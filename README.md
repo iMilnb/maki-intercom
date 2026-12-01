@@ -1,0 +1,129 @@
+# maki-intercom
+
+Agent-to-agent messaging between [maki](https://github.com/tontinton/maki) sessions on the same machine.
+
+Every maki session listens on a Unix socket named after its project directory. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
+
+```
+┌─ 📥 ← agent-gateway ──────────────────────────────────────┐
+│ [task #a31f02]                                           │
+│ Please run the migration and report the row count.        │
+└───────────────────────────────────────────────────────────┘
+```
+
+## Requirements
+
+- maki 0.7.4 or newer
+- Linux or macOS (Unix domain sockets)
+
+## Install
+
+Add the package to `~/.config/maki/init.lua`:
+
+```lua
+maki.pack.add({
+  "https://github.com/mounta11n/maki-intercom",
+})
+```
+
+Restart maki and approve the permissions it asks for. The entry file lives in `plugin/intercom.lua`; there is nothing else to wire up.
+
+## Usage
+
+The `intercom` tool takes four fields:
+
+| Field       | Type   | Description                                                        |
+|-------------|--------|--------------------------------------------------------------------|
+| `to`        | string | Target project directory basename, e.g. `agent-gateway`            |
+| `content`   | string | Message body; markdown is fine                                     |
+| `type`      | string | `task` (default), `reply`, `question` or `status`                  |
+| `reply_to`  | string | Task id for a `reply` or `status`                                  |
+
+The target is the basename of the other session's working directory. A full path works too and is reduced to its basename.
+
+Message types:
+
+- **task** — assign work; the sender gets a task id and can track the answer.
+- **reply** — answer a task and close it (`reply_to` = task id).
+- **question** — ask something without assigning work.
+- **status** — short progress note, also closes the task as acknowledged.
+
+`/intercom` prints the session's socket, the peers that currently have a socket and the open tasks it sent.
+
+### Example
+
+Session `agent-gateway` asks session `companion`:
+
+```lua
+intercom({
+  to = "companion",
+  type = "task",
+  content = "Run the test suite and send me the failing test names.",
+})
+```
+
+The companion sees a boxed task and replies:
+
+```lua
+intercom({
+  to = "agent-gateway",
+  type = "reply",
+  reply_to = "a31f02",
+  content = "Two failures: test_login_refresh, test_retry_budget.",
+})
+```
+
+## How it works
+
+- Each session binds `~/.local/state/maki/intercom/<basename>.sock` at plugin load. If the home directory is unavailable, it falls back to `/tmp/maki-intercom`.
+- The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects.
+- An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
+- If the prompt call fails, the plugin falls back to `maki.session.notify(..., { wake = true })` so the message is not lost.
+- The listener logs accept errors and retries instead of dying. A connection is handled in its own task, and a handler error cannot take the listener down.
+- Box widths are measured in terminal cells (`maki.ui.display_width`), so emojis, umlauts and CJK stay aligned. Long lines wrap instead of being truncated — the box is also what the receiving agent reads.
+
+## Permissions
+
+| Permission      | Why                                                          |
+|-----------------|--------------------------------------------------------------|
+| `fs_read`       | Find the home directory for the socket folder                |
+| `fs_write`      | Create the folder and remove a stale socket file             |
+| `run`           | Bind and connect Unix sockets (`maki.net`)                   |
+| `agent`         | Start a turn in the receiving session                         |
+| `session_write` | Inject the message as a prompt                                |
+
+No network permission is requested. The plugin never opens a TCP connection.
+
+## Security
+
+The sockets live in a directory under your home, so another local user can neither pre-create the directory nor replace a socket. Only processes running as you can connect, and that is the trust boundary: treat incoming messages like any other prompt from another agent, not like a signed instruction.
+
+The protocol has no authentication or encryption. It is a local IPC convenience, not a transport for untrusted hosts.
+
+## Limitations
+
+- Socket names are project directory basenames. Two sessions whose directories share a basename (for example two checkouts both called `api`) collide; start one of them from a differently named directory.
+- The task registry is in memory per process. A restart forgets sent tasks; the message history stays in the session transcript.
+- Unix only. Windows named pipes are not implemented.
+
+## Development
+
+The box renderer has a standalone test that needs only a Lua 5.4+ interpreter:
+
+```sh
+lua tests/box.lua
+```
+
+It extracts the box section from `plugin/intercom.lua`, stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width.
+
+Repository layout:
+
+```
+plugin/intercom.lua   entry file: tool, command, prompt hint, listener
+plugin.toml           manifest and permission request
+tests/box.lua         standalone box renderer test
+```
+
+## License
+
+MIT
