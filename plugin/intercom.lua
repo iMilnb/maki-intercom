@@ -225,11 +225,15 @@ local function handle_incoming(conn)
 
   -- Inject into the focused session. While that session is busy the prompt
   -- is queued and delivered when the turn reaches it.
+  -- maki's user-message renderer strips leading newlines and puts the `you>`
+  -- label on the first line. A line with one space survives the strip, so the
+  -- box starts on its own line and stays aligned.
+  local prompt = " \n" .. boxed .. "\n"
   maki.log.info("intercom: prompting session " .. sid)
-  local state, perr = maki.session.prompt("\n" .. boxed .. "\n", { session = sid })
+  local state, perr = maki.session.prompt(prompt, { session = sid })
   if not state then
     maki.log.warn("intercom: prompt failed (" .. (perr or "?") .. "), falling back to notify")
-    local ok, nerr = maki.session.notify("\n" .. boxed .. "\n", {
+    local ok, nerr = maki.session.notify(prompt, {
       session = sid,
       wake = true,
       display = label,

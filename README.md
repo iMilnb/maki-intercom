@@ -78,6 +78,7 @@ intercom({
 - Each session binds `~/.local/state/maki/intercom/<basename>.sock` at plugin load. If the home directory is unavailable, it falls back to `/tmp/maki-intercom`.
 - The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects.
 - An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
+- maki strips leading newlines from a user prompt and puts its `you>` label on the first line. The injected text therefore starts with a single space line, so the box begins on its own line and the top border stays aligned with the body.
 - If the prompt call fails, the plugin falls back to `maki.session.notify(..., { wake = true })` so the message is not lost.
 - The listener logs accept errors and retries instead of dying. A connection is handled in its own task, and a handler error cannot take the listener down.
 - Box widths are measured in terminal cells (`maki.ui.display_width`), so emojis, umlauts and CJK stay aligned. Long lines wrap instead of being truncated — the box is also what the receiving agent reads.
