@@ -124,6 +124,12 @@ plugin.toml           manifest and permission request
 tests/box.lua         standalone box renderer test
 ```
 
+## Credits
+
+The implementation was written mostly by **DeepSeek Flash** (`deepseek/deepseek-flash`)
+running inside maki. Yazan Agha-Schrader had the idea — inspired by Pi's intercom —
+and reviewed and tested the result.
+
 ## License
 
 MIT
