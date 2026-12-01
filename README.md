@@ -6,7 +6,7 @@ Every maki session listens on a Unix socket named after its project directory. T
 
 ```
 ┌─ 📥 ← agent-gateway ──────────────────────────────────────┐
-│ [task #a31f02]                                           │
+│ [task #a31f02]                                            │
 │ Please run the migration and report the row count.        │
 └───────────────────────────────────────────────────────────┘
 ```
