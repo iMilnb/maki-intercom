@@ -107,6 +107,10 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 - The task registry is in memory per process. A restart forgets sent tasks; the message history stays in the session transcript.
 - Unix only. Windows named pipes are not implemented.
 
+## Related
+
+- [maki-peer](https://github.com/lu-zero/maki-peer) — local peer discovery and observation messaging across Maki, OpenCode, Grok, Vibe and Claude Code. Reach for it when you need one spool across harnesses, broadcast or spawning peers. maki-intercom stays maki-native and focuses on addressed, framed conversations.
+
 ## Development
 
 The box renderer has a standalone test that needs only a Lua 5.4+ interpreter:
