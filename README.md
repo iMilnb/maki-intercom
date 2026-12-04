@@ -27,7 +27,7 @@ is two minutes; the GIF above is cut from it.
 
 ## Install
 
-Add the package to `~/.config/maki/init.lua`:
+Either add the package to `~/.config/maki/init.lua`:
 
 ```lua
 maki.pack.add({
@@ -35,7 +35,36 @@ maki.pack.add({
 })
 ```
 
-Restart maki and approve the permissions it asks for. The entry file lives in `plugin/intercom.lua`; there is nothing else to wire up.
+or install the files yourself — maki only `require`s from `lua/` under its config dir, so a checkout elsewhere is not reachable:
+
+```sh
+mkdir -p ~/.config/maki/lua
+cp plugin/intercom.lua ~/.config/maki/lua/intercom.lua
+```
+
+Then load it from `~/.config/maki/init.lua`:
+
+```lua
+require("intercom")
+```
+
+Grant the permissions in `~/.config/maki/plugin.toml` (merge into an existing file — this one is your own, so unlisted keys default to granted, but say what you use):
+
+```toml
+min_maki_version = "0.7.4"
+
+[permissions]
+fs_read = true
+fs_write = true
+env = true
+run = true
+agent = true
+session_write = true
+```
+
+Keep the `min_maki_version` line. A local install does not inherit the manifest's floor, so without it an maki older than 0.7.4 still loads the file and then dies inside the background listener — the Unix socket API is missing — with nothing better than `plugin global/init.lua: spawned task failed`. With the floor set, maki skips the file and warns at startup instead.
+
+Restart maki, or run `/reload`, and approve the permissions it asks for. A symlink works too (`ln -s .../maki-intercom/plugin/intercom.lua ~/.config/maki/lua/intercom.lua`), which keeps a `git pull` live.
 
 ## Usage
 
@@ -82,9 +111,36 @@ intercom({
 })
 ```
 
+## Sharing one socket directory across containers
+
+Sessions in separate containers can still reach each other: a Unix socket is an ordinary file, so sharing its directory is enough and nothing else about the containers has to be shared. Point every container at one mounted directory:
+
+```yaml
+services:
+  maki-a: &maki
+    image: my-maki
+    user: "1000:1000"
+    volumes:
+      - intercom:/run/intercom
+    environment:
+      MAKI_INTERCOM_DIR: /run/intercom
+  maki-b:
+    <<: *maki
+```
+
+Four things to get right:
+
+- **`MAKI_INTERCOM_DIR`** moves the socket folder. It is expanded with `maki.fs.abspath`, so `~/shared/intercom` works and a relative value resolves against the session's directory — pass an absolute path inside the mount. Reading it costs the `env` permission; without that grant the plugin loads and quietly uses the default path, so check the `(source)` suffix in the log line or in `/intercom` to see which rule won.
+- **Same UID.** `bind()` creates the socket `0777 & ~umask`, so `connect()` fails for a different UID even though the file is visible. Run the containers with `--user $(id -u):$(id -g)`, or a shared group with a `0002` umask.
+- **Distinct basenames.** A socket is named after the session's directory basename, so `/work` in every container means every session binds `work.sock` and the last one to load wins.
+- **Local filesystem only.** A bind mount, named volume or tmpfs on the host is fine; NFS is unreliable for sockets, and no shared filesystem crosses machines.
+
+A stale `*.sock` left by a container that exited is removed when a session with that name binds again, but `/intercom` lists it until then — delete it by hand after a container is gone for good.
+
 ## How it works
 
-- Each session binds `~/.local/state/maki/intercom/<basename>.sock` at plugin load. If the home directory is unavailable, it falls back to `/tmp/maki-intercom`.
+- Each session binds `<socket-dir>/<basename>.sock` at plugin load. The directory is `$MAKI_INTERCOM_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won.
+- A socket path longer than 100 bytes is warned about: `struct sockaddr_un` holds about 107 on Linux and 103 on macOS, which deep mount paths can exceed.
 - The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects.
 - An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
 - maki strips leading newlines from a user prompt and puts its `you>` label on the first line. The injected text therefore starts with a single space line, so the box begins on its own line and the top border stays aligned with the body.
@@ -98,6 +154,7 @@ intercom({
 |-----------------|--------------------------------------------------------------|
 | `fs_read`       | Find the home directory for the socket folder                |
 | `fs_write`      | Create the folder and remove a stale socket file             |
+| `env`           | Read `MAKI_INTERCOM_DIR` to relocate the socket folder        |
 | `run`           | Bind and connect Unix sockets (`maki.net`)                   |
 | `agent`         | Start a turn in the receiving session                         |
 | `session_write` | Inject the message as a prompt                                |
@@ -106,7 +163,9 @@ No network permission is requested. The plugin never opens a TCP connection.
 
 ## Security
 
-The sockets live in a directory under your home, so another local user can neither pre-create the directory nor replace a socket. Only processes running as you can connect, and that is the trust boundary: treat incoming messages like any other prompt from another agent, not like a signed instruction.
+Without the override the sockets live in a directory under your home, so another local user can neither pre-create the directory nor replace a socket. Only processes running as you can connect, and that is the trust boundary: treat incoming messages like any other prompt from another agent, not like a signed instruction.
+
+`MAKI_INTERCOM_DIR` widens that boundary to whatever the directory you point at allows, which is why the containers recipe keeps every container on one UID. Nothing in the protocol authenticates the sender.
 
 The protocol has no authentication or encryption. It is a local IPC convenience, not a transport for untrusted hosts.
 
@@ -122,13 +181,14 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Development
 
-The box renderer has a standalone test that needs only a Lua 5.4+ interpreter:
+Two standalone tests need only a Lua 5.4+ interpreter:
 
 ```sh
-lua tests/box.lua
+lua tests/box.lua         # box renderer
+lua tests/socket_dir.lua  # socket directory resolution
 ```
 
-It extracts the box section from `plugin/intercom.lua`, stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width.
+`tests/box.lua` extracts the box section from `plugin/intercom.lua`, stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` extracts `socket_dir()`, stubs `maki.uv` and `maki.fs`, and checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load.
 
 Repository layout:
 
@@ -136,6 +196,7 @@ Repository layout:
 plugin/intercom.lua   entry file: tool, command, prompt hint, listener
 plugin.toml           manifest and permission request
 tests/box.lua         standalone box renderer test
+tests/socket_dir.lua  standalone socket directory test
 ```
 
 ## Credits

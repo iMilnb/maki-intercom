@@ -2,11 +2,13 @@ min_maki_version = "0.7.4"
 
 # fs_read:  locate the home directory for the socket folder
 # fs_write: create the folder and remove stale socket files
+# env:      read MAKI_INTERCOM_DIR to relocate the socket folder into a shared mount
 # run:      bind and connect Unix sockets (maki.net)
 # agent + session_write: inject an incoming message as a prompt
 [permissions]
 fs_read = true
 fs_write = true
+env = true
 run = true
 agent = true
 session_write = true
