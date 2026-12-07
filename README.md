@@ -72,12 +72,12 @@ The `intercom` tool takes four fields:
 
 | Field       | Type   | Description                                                        |
 |-------------|--------|--------------------------------------------------------------------|
-| `to`        | string | Target project directory basename, e.g. `agent-gateway`            |
+| `to`        | string | Target peer name, e.g. `agent-gateway`                             |
 | `content`   | string | Message body; markdown is fine                                     |
 | `type`      | string | `task` (default), `reply`, `question` or `status`                  |
 | `reply_to`  | string | Task id for a `reply` or `status`                                  |
 
-The target is the basename of the other session's working directory. A full path works too and is reduced to its basename.
+The target is the other session's peer name: the basename of its working directory, or the name it set with `MAKI_INTERCOM_NAME`. A full path works too and is reduced to its basename. Your own name is whichever of those two applies to you; `/intercom` prints it and says which rule produced it.
 
 Message types:
 
@@ -122,24 +122,28 @@ services:
     user: "1000:1000"
     volumes:
       - intercom:/run/intercom
-    environment:
+    environment: &env
       MAKI_INTERCOM_DIR: /run/intercom
+      MAKI_INTERCOM_NAME: orchestrator
   maki-b:
     <<: *maki
+    environment:
+      <<: *env
+      MAKI_INTERCOM_NAME: worker
 ```
 
 Four things to get right:
 
 - **`MAKI_INTERCOM_DIR`** moves the socket folder. It is expanded with `maki.fs.abspath`, so `~/shared/intercom` works and a relative value resolves against the session's directory — pass an absolute path inside the mount. Reading it costs the `env` permission; without that grant the plugin loads and quietly uses the default path, so check the `(source)` suffix in the log line or in `/intercom` to see which rule won.
 - **Same UID.** `bind()` creates the socket `0777 & ~umask`, so `connect()` fails for a different UID even though the file is visible. Run the containers with `--user $(id -u):$(id -g)`, or a shared group with a `0002` umask.
-- **Distinct basenames.** A socket is named after the session's directory basename, so `/work` in every container means every session binds `work.sock` and the last one to load wins.
+- **Distinct names.** A socket is named after the session's directory basename, so `/work` in every container means every session binds `work.sock` and the last one to load wins. `MAKI_INTERCOM_NAME` overrides it, which is what the example above does; the value must be one non-empty path component, and anything else — empty, `..`, a separator — is warned about and ignored in favour of the directory basename.
 - **Local filesystem only.** A bind mount, named volume or tmpfs on the host is fine; NFS is unreliable for sockets, and no shared filesystem crosses machines.
 
 A stale `*.sock` left by a container that exited is removed when a session with that name binds again, but `/intercom` lists it until then — delete it by hand after a container is gone for good.
 
 ## How it works
 
-- Each session binds `<socket-dir>/<basename>.sock` at plugin load. The directory is `$MAKI_INTERCOM_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won.
+- Each session binds `<socket-dir>/<name>.sock` at plugin load. The name is `$MAKI_INTERCOM_NAME` when set, otherwise the basename of the working directory. The directory is `$MAKI_INTERCOM_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won for both.
 - A socket path longer than 100 bytes is warned about: `struct sockaddr_un` holds about 107 on Linux and 103 on macOS, which deep mount paths can exceed.
 - The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects.
 - An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
@@ -171,7 +175,7 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Limitations
 
-- Socket names are project directory basenames. Two sessions whose directories share a basename (for example two checkouts both called `api`) collide; start one of them from a differently named directory.
+- Two sessions whose names collide share one socket: the second to load removes the first's socket file and binds over it, so messages meant for the first go to the second. Directory basenames collide easily — two checkouts both called `api`, or two containers both starting in `/work` — so set `MAKI_INTERCOM_NAME` on one of them. A reload of the same session is fine: it removes its own stale socket first.
 - The task registry is in memory per process. A restart forgets sent tasks; the message history stays in the session transcript.
 - Unix only. Windows named pipes are not implemented.
 
@@ -186,9 +190,10 @@ Two standalone tests need only a Lua 5.4+ interpreter:
 ```sh
 lua tests/box.lua         # box renderer
 lua tests/socket_dir.lua  # socket directory resolution
+lua tests/peer_name.lua   # peer name resolution
 ```
 
-`tests/box.lua` extracts the box section from `plugin/intercom.lua`, stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` extracts `socket_dir()`, stubs `maki.uv` and `maki.fs`, and checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load.
+Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component.
 
 Repository layout:
 
@@ -197,6 +202,7 @@ plugin/intercom.lua   entry file: tool, command, prompt hint, listener
 plugin.toml           manifest and permission request
 tests/box.lua         standalone box renderer test
 tests/socket_dir.lua  standalone socket directory test
+tests/peer_name.lua   standalone peer name test
 ```
 
 ## Credits

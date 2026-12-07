@@ -9,6 +9,7 @@
 
 local SOCKET_DIR_NAME = "intercom"
 local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
+local NAME_ENV = "MAKI_INTERCOM_NAME"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
 local MAX_BOX_WIDTH = 70   -- total terminal cells, borders included
 local MIN_BOX_INNER = 16   -- keep tiny messages from collapsing
@@ -29,6 +30,32 @@ local function cwd_basename()
   local cwd = maki.uv.cwd()
   return maki.fs.basename(cwd) or "unknown"
 end
+
+-- The name is also the socket file's base name, so it has to stay one path
+-- component: no separator, no traversal, nothing empty.
+local function valid_peer_name(name)
+  if type(name) ~= "string" or name == "" or name == "." or name == ".." then return false end
+  if name:find("[/\\]") or name:find("\0") then return false end
+  return true
+end
+
+-- Returns the peer name and a short label for where it came from, the same
+-- pattern as socket_dir(). Sessions that would otherwise collide on their
+-- directory basename — two containers both starting in /work — set the env.
+local function peer_name()
+  local ok, override = pcall(maki.uv.os_getenv, NAME_ENV)
+  if ok and override ~= nil then
+    local name = tostring(override):match("^%s*(.-)%s*$")
+    if valid_peer_name(name) then
+      return name, "$" .. NAME_ENV
+    end
+    maki.log.warn("intercom: ignoring " .. NAME_ENV .. " '" .. tostring(override)
+      .. "': the peer name must be one non-empty path component")
+  end
+  return cwd_basename(), "cwd"
+end
+
+local PEER_NAME, PEER_NAME_SOURCE = peer_name()
 
 -- Returns the directory and a short label for where it came from, so /intercom
 -- can show which rule produced the path.
@@ -272,7 +299,7 @@ local function start_listener()
     return
   end
 
-  local name = cwd_basename()
+  local name = PEER_NAME
   local path = socket_path(name)
 
   -- struct sockaddr_un holds ~107 bytes on Linux and ~103 on macOS.
@@ -322,7 +349,7 @@ maki.api.register_tool({
   description = [[Send a message to another maki agent session via Unix socket.
 
 Use this to coordinate with a worker or orchestrator in another project.
-The target is the project directory basename, e.g. "agent-gateway".
+The target is the peer's name: its project directory basename ("agent-gateway"), or the name it set with MAKI_INTERCOM_NAME.
 
 Message types:
 - "task": assign work to another session (default)
@@ -339,7 +366,7 @@ Keep progress notes short — the user watches both panes visually.]],
     properties = {
       to = {
         type = "string",
-        description = "Target: project basename (e.g. 'agent-gateway') or full path.",
+        description = "Target: peer name — project basename (e.g. 'agent-gateway'), a MAKI_INTERCOM_NAME override, or a full path.",
         required = true,
       },
       content = {
@@ -381,7 +408,7 @@ Keep progress notes short — the user watches both panes visually.]],
     end
 
     local msg = {
-      from = cwd_basename(),
+      from = PEER_NAME,
       to = target,
       type = msg_type,
       content = input.content,
@@ -441,7 +468,7 @@ maki.api.register_command({
     local name = cwd_basename()
     local path = socket_path(name)
     local lines = {
-      "intercom: " .. name,
+      "intercom: " .. name .. "  (" .. PEER_NAME_SOURCE .. ")",
       "  socket: " .. path .. "  (" .. SOCKET_DIR_SOURCE .. ")",
       "",
     }
