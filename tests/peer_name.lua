@@ -25,7 +25,14 @@ maki = {
     cwd = function() return CWD end,
   },
   fs = {
-    basename = function() return BASENAME end,
+    -- Enforce the real signature: fs.basename() takes a string, and passing it
+    -- a nil cwd used to raise during module load.
+    basename = function(path)
+      if type(path) ~= "string" then
+        error("fs.basename: expected a string, got " .. type(path))
+      end
+      return BASENAME
+    end,
   },
   log = {
     warn = function(msg)
@@ -50,7 +57,9 @@ local cases = {
   { desc = "traversal falls back",             env = "..",           cwd = "/work", basename = "work", want = "work",          source = "cwd", warn = 1 },
   { desc = "dot falls back",                   env = ".",            cwd = "/work", basename = "work", want = "work",          source = "cwd", warn = 1 },
   { desc = "ungranted env falls back",         env = "orchestrator", cwd = "/work", basename = "work", want = "work",          source = "cwd", warn = 0, deny = true },
-  { desc = "no cwd basename is unknown",       env = nil,            cwd = nil, basename = nil, want = "unknown",              source = "cwd", warn = 0 },
+  { desc = "nil cwd is unknown",               env = nil,            cwd = nil, basename = nil, want = "unknown",              source = "cwd", warn = 0 },
+  { desc = "empty cwd is unknown",             env = nil,            cwd = "",     basename = nil, want = "unknown",              source = "cwd", warn = 0 },
+  { desc = "override survives nil cwd",        env = "orchestrator", cwd = nil,     basename = nil, want = "orchestrator",      source = "$MAKI_INTERCOM_NAME", warn = 0 },
 }
 
 local failed = 0

@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  box:
+  lua-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,3 +13,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y lua5.4
       - name: Test box renderer
         run: lua5.4 tests/box.lua
+      - name: Test socket directory resolution
+        run: lua5.4 tests/socket_dir.lua
+      - name: Test peer name resolution
+        run: lua5.4 tests/peer_name.lua

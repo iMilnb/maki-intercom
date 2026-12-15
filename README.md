@@ -158,7 +158,7 @@ A stale `*.sock` left by a container that exited is removed when a session with 
 |-----------------|--------------------------------------------------------------|
 | `fs_read`       | Find the home directory for the socket folder                |
 | `fs_write`      | Create the folder and remove a stale socket file             |
-| `env`           | Read `MAKI_INTERCOM_DIR` to relocate the socket folder        |
+| `env`           | Read `MAKI_INTERCOM_DIR` and `MAKI_INTERCOM_NAME`              |
 | `run`           | Bind and connect Unix sockets (`maki.net`)                   |
 | `agent`         | Start a turn in the receiving session                         |
 | `session_write` | Inject the message as a prompt                                |
@@ -168,6 +168,8 @@ No network permission is requested. The plugin never opens a TCP connection.
 ## Security
 
 Without the override the sockets live in a directory under your home, so another local user can neither pre-create the directory nor replace a socket. Only processes running as you can connect, and that is the trust boundary: treat incoming messages like any other prompt from another agent, not like a signed instruction.
+
+That guarantee depends on the directory. `/tmp/maki-intercom`, used when no home directory is available, is world-writable: any local user can create the directory, replace a socket and read what arrives, so treat messages there as coming from anyone on the machine.
 
 `MAKI_INTERCOM_DIR` widens that boundary to whatever the directory you point at allows, which is why the containers recipe keeps every container on one UID. Nothing in the protocol authenticates the sender.
 
@@ -185,7 +187,7 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Development
 
-Two standalone tests need only a Lua 5.4+ interpreter:
+Three standalone tests need only a Lua 5.4+ interpreter:
 
 ```sh
 lua tests/box.lua         # box renderer

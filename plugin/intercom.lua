@@ -1,11 +1,14 @@
 -- maki-intercom: agent-to-agent messaging between maki sessions.
--- Every session listens on <state-dir>/intercom/<project>.sock, or in the
--- directory MAKI_INTERCOM_DIR names when that variable is set.
+-- Every session listens on <socket-dir>/<name>.sock. MAKI_INTERCOM_DIR moves
+-- the directory and MAKI_INTERCOM_NAME overrides the name; the defaults are
+-- ~/.local/state/maki/intercom and the basename of the working directory.
 -- Incoming messages are injected as framed boxes so the agent and the user
 -- can tell them apart from typed input.
 --
--- Without the override the socket path is user-private: other local users can
--- neither create the directory nor connect to the sockets inside it.
+-- Under the home directory the socket path is user-private: other local users
+-- can neither create the directory nor connect to the sockets inside it. The
+-- /tmp/maki-intercom fallback is world-writable, so that guarantee does not
+-- hold there.
 
 local SOCKET_DIR_NAME = "intercom"
 local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
@@ -28,6 +31,10 @@ end
 
 local function cwd_basename()
   local cwd = maki.uv.cwd()
+  -- uv.cwd() is nil when the working directory cannot be read, and
+  -- fs.basename() takes a string. peer_name() runs at module load, so an
+  -- unguarded call here would take the whole plugin down with it.
+  if type(cwd) ~= "string" or cwd == "" then return "unknown" end
   return maki.fs.basename(cwd) or "unknown"
 end
 
@@ -317,7 +324,8 @@ local function start_listener()
     return
   end
 
-  maki.log.info("intercom: listening on " .. path .. " (" .. SOCKET_DIR_SOURCE .. ")")
+  maki.log.info("intercom: listening on " .. path
+    .. " (name " .. PEER_NAME_SOURCE .. ", dir " .. SOCKET_DIR_SOURCE .. ")")
 
   while true do
     local conn, aerr = listener:accept()
@@ -465,7 +473,8 @@ maki.api.register_command({
   description = "Show intercom status: socket, peers, open tasks",
   nargs = "?",
   handler = function(_opts)
-    local name = cwd_basename()
+    -- Report the endpoint the listener actually bound, not a recomputation.
+    local name = PEER_NAME
     local path = socket_path(name)
     local lines = {
       "intercom: " .. name .. "  (" .. PEER_NAME_SOURCE .. ")",
