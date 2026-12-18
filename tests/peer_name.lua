@@ -44,7 +44,8 @@ maki = {
 }
 
 CWD, BASENAME = "/work", "work"
-local peer_name = assert(load(code .. "\nreturn peer_name", "peer_name"))()
+local peer_name, valid_peer_name, resolve_name =
+  assert(load(code .. "\nreturn peer_name, valid_peer_name, resolve_name", "peer_name"))()
 
 local cases = {
   { desc = "override wins",                    env = "orchestrator", cwd = "/work", basename = "work", want = "orchestrator", source = "$MAKI_INTERCOM_NAME", warn = 0 },
@@ -82,4 +83,36 @@ if failed > 0 then
   print(failed .. " of " .. #cases .. " cases failed")
   os.exit(1)
 end
-print("all " .. #cases .. " peer name cases resolved as documented")
+
+-- Sending side: the tool handler validates its `to` with the same rule the
+-- session applies to its own name — resolve_name first (a full path is
+-- reduced to its basename), then valid_peer_name must pass before anything
+-- connects. This is exactly the handler's expression, copied verbatim.
+local target_cases = {
+  { desc = "bare name passes",       to = "agent-gateway",      basename = nil,        want = true },
+  { desc = "full path is reduced",   to = "/home/dev/agent-gw", basename = "agent-gw", want = true },
+  { desc = "path reducing to empty", to = "/",                  basename = "",         want = false },
+  { desc = "empty rejected",         to = "",                   basename = nil,        want = false },
+  { desc = "nil rejected",           to = nil,                  basename = nil,        want = false },
+  { desc = "non-string rejected",    to = 42,                   basename = nil,        want = false },
+  { desc = "traversal rejected",     to = "..",                 basename = nil,        want = false },
+  { desc = "separator rejected",     to = "a/b",                basename = nil,        want = false },
+}
+
+for _, c in ipairs(target_cases) do
+  BASENAME = c.basename
+  local ok, got = pcall(function()
+    local target = type(c.to) == "string" and resolve_name(c.to)
+    return valid_peer_name(target)
+  end)
+  if not ok then got = "raised " .. tostring(got) end
+  local pass = got == c.want
+  if not pass then failed = failed + 1 end
+  print((pass and "OK   " or "FAIL ") .. "target: " .. c.desc .. " -> " .. tostring(got))
+end
+
+if failed > 0 then
+  print(failed .. " of " .. (#cases + #target_cases) .. " cases failed")
+  os.exit(1)
+end
+print("all " .. (#cases + #target_cases) .. " peer name and target cases resolved as documented")

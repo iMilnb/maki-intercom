@@ -17,3 +17,9 @@ jobs:
         run: lua5.4 tests/socket_dir.lua
       - name: Test peer name resolution
         run: lua5.4 tests/peer_name.lua
+      - name: Test task state transitions
+        run: lua5.4 tests/lifecycle.lua
+      - name: Test artifact validation and rendering
+        run: lua5.4 tests/artifacts.lua
+      - name: Test peer cards
+        run: lua5.4 tests/peer_card.lua

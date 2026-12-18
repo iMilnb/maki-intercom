@@ -3,3 +3,6 @@
 
 # demo tooling, local only
 scripts/
+
+# local only: $HOME bind-mounted into the container worktree
+/maki/
