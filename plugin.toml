@@ -1,8 +1,8 @@
 min_maki_version = "0.7.4"
 
-# fs_read:  locate the home directory for the socket folder
-# fs_write: create the folder and remove stale socket files
-# env:      read MAKI_INTERCOM_DIR (shared mount) and MAKI_INTERCOM_NAME (peer name)
+# fs_read:  locate the home directory, read peer cards, probe artifact paths
+# fs_write: create the folder, remove stale socket files, write the peer card
+# env:      read MAKI_INTERCOM_DIR (shared mount), MAKI_INTERCOM_NAME (peer name), MAKI_INTERCOM_ROLE (card role)
 # run:      bind and connect Unix sockets (maki.net)
 # agent + session_write: inject an incoming message as a prompt
 [permissions]

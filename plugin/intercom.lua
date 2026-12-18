@@ -3,7 +3,10 @@
 -- the directory and MAKI_INTERCOM_NAME overrides the name; the defaults are
 -- ~/.local/state/maki/intercom and the basename of the working directory.
 -- Incoming messages are injected as framed boxes so the agent and the user
--- can tell them apart from typed input.
+-- can tell them apart from typed input. Tasks are tracked through explicit
+-- states (working, input_required, completed, failed, cancelled); each
+-- session also drops a <name>.card.json beside its socket so /intercom can
+-- show who is on the wire and what they own (MAKI_INTERCOM_ROLE tags it).
 --
 -- Under the home directory the socket path is user-private: other local users
 -- can neither create the directory nor connect to the sockets inside it. The
@@ -13,12 +16,19 @@
 local SOCKET_DIR_NAME = "intercom"
 local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
 local NAME_ENV = "MAKI_INTERCOM_NAME"
+local ROLE_ENV = "MAKI_INTERCOM_ROLE"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
 local MAX_BOX_WIDTH = 70   -- total terminal cells, borders included
 local MIN_BOX_INNER = 16   -- keep tiny messages from collapsing
 local MAX_MESSAGE_BYTES = 1024 * 1024
+local MAX_ARTIFACTS = 8
+local MAX_ARTIFACT_NOTE = 120
+local MAX_ROLE_LEN = 80
 
-local registry = {} -- task_id → { to, sent_at, status, content_preview }
+-- Sent tasks: task_id → { to, sent_at, state, content_preview }
+local registry = {}
+-- Received tasks we have not answered yet: task_id → { from, received_at, answered, content_preview }
+local incoming = {}
 local counter = 0
 
 -- ─── helpers ──────────────────────────────────────────────────────────────
@@ -220,6 +230,144 @@ local function recv_json(conn)
   return decoded
 end
 
+-- ─── task state ───────────────────────────────────────────────────────────
+-- Sent tasks are tracked from send to a terminal state, borrowing the task
+-- lifecycle of agent-protocol designs (A2A) without the HTTP transport.
+-- States travel on an optional `state` field of reply/status/question
+-- messages. Peers on the old wire never send one and get the old behaviour
+-- (ack for status, done for reply), so both versions interoperate.
+
+local OPEN_STATES = {
+  submitted = true, working = true, input_required = true, ack = true,
+}
+local VALID_STATES = {
+  submitted = true, working = true, input_required = true,
+  ack = true, completed = true, failed = true, cancelled = true,
+}
+local STALE_AFTER = 300 -- seconds without any word back before /intercom flags a task
+
+local function normalise_state(v)
+  if type(v) ~= "string" then return nil end
+  local s = v:lower()
+  if VALID_STATES[s] then return s end
+  return nil
+end
+
+-- The state a tracked task moves to when a message referencing it arrives,
+-- or nil for no change. Terminal states are never reopened, and a message
+-- that does not carry reply_to references nothing.
+local function next_task_state(entry, msg_type, msg)
+  if not entry or not OPEN_STATES[entry.state] then return nil end
+  if not msg.reply_to then return nil end
+  if msg_type == "question" then return "input_required" end
+  if msg_type == "reply" or msg_type == "status" then
+    local explicit = normalise_state(msg.state)
+    if explicit then return explicit end
+    return msg_type == "reply" and "completed" or "ack"
+  end
+  return nil
+end
+
+-- ─── artifacts ────────────────────────────────────────────────────────────
+-- Large payloads (dmesg, build logs, patch series) travel as paths on a
+-- shared filesystem instead of bytes inside the message frame.
+
+local function normalise_artifacts(list)
+  if list == nil then return {} end
+  if type(list) ~= "table" then return nil, "artifacts must be an array" end
+  if #list > MAX_ARTIFACTS then
+    return nil, "artifacts: at most " .. MAX_ARTIFACTS .. " entries"
+  end
+  local out = {}
+  for i, a in ipairs(list) do
+    if type(a) ~= "table" then
+      return nil, "artifacts[" .. i .. "] must be an object"
+    end
+    local path = a.path
+    if type(path) ~= "string" or path == "" then
+      return nil, "artifacts[" .. i .. "].path must be a non-empty string"
+    end
+    if path:sub(1, 1) ~= "/" then
+      return nil, "artifacts[" .. i .. "].path must be absolute: " .. path
+    end
+    out[i] = {
+      path = path,
+      note = type(a.note) == "string" and a.note:sub(1, MAX_ARTIFACT_NOTE) or nil,
+    }
+  end
+  return out
+end
+
+-- One line per artifact, with an existence marker: the shared filesystem is
+-- an assumption, and a missing path means that assumption broke, so say so
+-- instead of letting the receiver hunt for the file.
+local function format_artifacts(list, probe)
+  local lines = { "📦 artifacts:" }
+  for _, a in ipairs(list) do
+    local path = tostring(a.path or "?")
+    local line = "  " .. path .. " [" .. (probe(path) and "ok" or "missing") .. "]"
+    if type(a.note) == "string" and a.note ~= "" then line = line .. "  " .. a.note end
+    table.insert(lines, line)
+  end
+  return lines
+end
+
+-- ─── peer cards ───────────────────────────────────────────────────────────
+-- The Agent Card idea, kept local: each session writes a small JSON file
+-- next to its socket, so /intercom can answer "who is on the wire, and
+-- what are they working on" once more than two sessions share a directory.
+
+local function peer_role()
+  local ok, override = pcall(maki.uv.os_getenv, ROLE_ENV)
+  if not ok or override == nil then return "" end
+  local role = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+  if #role > MAX_ROLE_LEN then role = role:sub(1, MAX_ROLE_LEN) end
+  return role
+end
+
+local function card_path(name)
+  return SOCKET_DIR .. "/" .. name .. ".card.json"
+end
+
+-- Plain table build so the content is testable without touching a filesystem.
+local function card_table()
+  local cwd = maki.uv.cwd()
+  return {
+    name = PEER_NAME,
+    project = cwd_basename(),
+    cwd = type(cwd) == "string" and cwd or nil,
+    socket = socket_path(PEER_NAME),
+    role = peer_role(),
+    started_at = os.time(),
+  }
+end
+
+local function write_card()
+  local data = maki.json.encode(card_table())
+  if not data then return "json encode failed" end
+  return maki.fs.atomic_write(card_path(PEER_NAME), data)
+end
+
+-- Cards outlive crashed sessions and reload races, and there is no shutdown
+-- hook to remove them, so readers decide what is live: no socket, no peer.
+-- Returns the decoded cards (peer → table); `live` mirrors the socket list.
+local function read_cards(sock_names)
+  local live, cards = {}, {}
+  for _, n in ipairs(sock_names) do live[n] = true end
+  local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.card.json" })
+  if files then
+    for _, f in ipairs(files) do
+      local peer = f:match("(.*)%.card%.json")
+      if peer and valid_peer_name(peer) and not cards[peer] then
+        local text = maki.fs.read(card_path(peer))
+        local card = text and maki.json.decode(text)
+        if type(card) == "table" then cards[peer] = card end
+      end
+    end
+  end
+  return cards, live
+end
+
 -- ─── incoming handler ─────────────────────────────────────────────────────
 
 local function handle_incoming(conn)
@@ -233,6 +381,25 @@ local function handle_incoming(conn)
   local msg_type = tostring(msg.type or "task")
   local from = tostring(msg.from or "?")
   maki.log.info("intercom: received " .. msg_type .. " from " .. from)
+
+  -- Remember received tasks so /intercom can show what still owes an
+  -- answer, and so our own reply can mark one as answered.
+  if msg_type == "task" and type(msg.id) == "string" and msg.id ~= "" then
+    incoming[msg.id] = {
+      from = from,
+      received_at = os.time(),
+      answered = false,
+      content_preview = tostring(msg.content or ""):sub(1, 80),
+    }
+  end
+
+  -- Advance a tracked sent task on any message that references it: replies
+  -- and statuses move it forward, a question marks it input_required.
+  if type(msg.reply_to) == "string" then
+    local entry = registry[msg.reply_to]
+    local next_state = next_task_state(entry, msg_type, msg)
+    if entry and next_state then entry.state = next_state end
+  end
 
   local sid, sid_err = maki.session.current()
   if not sid then
@@ -259,16 +426,12 @@ local function handle_incoming(conn)
   local body = ""
   if task_line ~= "" then body = task_line .. "\n" end
   body = body .. tostring(msg.content or "")
+  if type(msg.artifacts) == "table" and #msg.artifacts > 0 then
+    body = body .. "\n" .. table.concat(
+      format_artifacts(msg.artifacts, maki.fs.metadata), "\n")
+  end
 
   local boxed = make_box(label, body)
-
-  -- Mark a task as done when its reply or status comes back.
-  if (msg_type == "reply" or msg_type == "status") and msg.reply_to then
-    local entry = registry[msg.reply_to]
-    if entry then
-      entry.status = msg_type == "reply" and "done" or "ack"
-    end
-  end
 
   -- Inject into the focused session. While that session is busy the prompt
   -- is queued and delivered when the turn reaches it.
@@ -327,6 +490,13 @@ local function start_listener()
   maki.log.info("intercom: listening on " .. path
     .. " (name " .. PEER_NAME_SOURCE .. ", dir " .. SOCKET_DIR_SOURCE .. ")")
 
+  -- A card failure must not take the listener down: peers still see the
+  -- socket, they just lose the role tag.
+  local cerr = write_card()
+  if cerr then
+    maki.log.warn("intercom: could not write peer card: " .. tostring(cerr))
+  end
+
   while true do
     local conn, aerr = listener:accept()
     if not conn then
@@ -365,6 +535,13 @@ Message types:
 - "question": ask the other side something
 - "status": brief progress update
 
+Task state: tasks are tracked from send to a terminal state. Set state= explicitly on a reply/status when it matters:
+- state="working" when you pick a task up, "failed" or "cancelled" to end it early.
+- Blocked on the other side: type="question" with reply_to — the task shows as input_required.
+A reply without state means completed. Older peers never send state and behave as before.
+
+Large payloads: do not paste build logs, dmesg output or patch series into content. Write them to a file and pass absolute paths via artifacts=[{path, note}]; the receiving session reads them from the shared filesystem (both sessions must share it).
+
 If you received a boxed message (┌─ 📥 ← ...), it came from another agent.
 Reply using intercom with type="reply" and the task id as reply_to.
 Keep progress notes short — the user watches both panes visually.]],
@@ -390,6 +567,24 @@ Keep progress notes short — the user watches both panes visually.]],
       reply_to = {
         type = "string",
         description = "Task id to reply to (for type=reply/status).",
+      },
+      state = {
+        type = "string",
+        enum = { "working", "input_required", "completed", "failed", "cancelled" },
+        description = "Task state for type=reply/status. Omit on a final reply: it means completed.",
+      },
+      artifacts = {
+        type = "array",
+        maxItems = 8,
+        description = "Files instead of pasted content: absolute paths on the shared filesystem (max 8).",
+        items = {
+          type = "object",
+          properties = {
+            path = { type = "string", description = "Absolute path readable by both sessions." },
+            note = { type = "string", description = "One line: what the file is." },
+          },
+          required = { "path" },
+        },
       },
     },
     required = { "to", "content" },
@@ -420,19 +615,43 @@ Keep progress notes short — the user watches both panes visually.]],
       to = target,
       type = msg_type,
       content = input.content,
+      v = 2,
       ts = os.time(),
     }
+
+    local arts, aerr = normalise_artifacts(input.artifacts)
+    if aerr then
+      return { llm_output = "error: " .. aerr, is_error = true }
+    end
+    if #arts > 0 then msg.artifacts = arts end
+
+    if input.state ~= nil then
+      if msg_type ~= "reply" and msg_type ~= "status" then
+        return { llm_output = "error: state is only valid with type=reply/status", is_error = true }
+      end
+      local st = normalise_state(input.state)
+      if not st then
+        return {
+          llm_output = "error: unknown state: " .. tostring(input.state)
+            .. " (working, input_required, completed, failed, cancelled)",
+          is_error = true,
+        }
+      end
+      msg.state = st
+    end
 
     if msg_type == "task" then
       msg.id = short_id()
       registry[msg.id] = {
         to = target,
         sent_at = os.time(),
-        status = "sent",
+        state = "submitted",
         content_preview = (input.content or ""):sub(1, 80),
       }
     elseif input.reply_to then
       msg.reply_to = input.reply_to
+      local owed = incoming[input.reply_to]
+      if owed and msg_type == "reply" then owed.answered = true end
     end
 
     local serr = send_json(conn, msg)
@@ -470,7 +689,7 @@ Keep progress notes short — the user watches both panes visually.]],
 
 maki.api.register_command({
   name = "/intercom",
-  description = "Show intercom status: socket, peers, open tasks",
+  description = "Show intercom status: socket, peers (with roles), task states, owed replies",
   nargs = "?",
   handler = function(_opts)
     -- Report the endpoint the listener actually bound, not a recomputation.
@@ -482,39 +701,84 @@ maki.api.register_command({
       "",
     }
 
-    local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
-    if files and #files > 0 then
+    -- The sockets say who is reachable; the cards say who and what they
+    -- own. A card without a socket is left over from a dead session.
+    local sock_files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
+    local sock_names = {}
+    if sock_files then
+      for _, f in ipairs(sock_files) do
+        sock_names[#sock_names + 1] = f:match("(.*)%.sock") or f
+      end
+      table.sort(sock_names)
+    end
+    local cards, live = read_cards(sock_names)
+    if #sock_names > 0 or next(cards) then
       table.insert(lines, "  peers:")
-      for _, f in ipairs(files) do
-        local peer = f:match("(.*)%.sock") or f
-        local marker = peer == name and " ←" or ""
-        table.insert(lines, "    " .. peer .. marker)
+      for _, peer in ipairs(sock_names) do
+        local card = cards[peer]
+        local extra = ""
+        if card and type(card.role) == "string" and card.role ~= "" then
+          extra = extra .. "  " .. card.role
+        end
+        if card and type(card.project) == "string" and card.project ~= peer then
+          extra = extra .. "  (project " .. card.project .. ")"
+        end
+        table.insert(lines, "    " .. peer .. (peer == name and " ←" or "") .. extra)
+      end
+      local stale = {}
+      for peer in pairs(cards) do
+        if not live[peer] then stale[#stale + 1] = peer end
+      end
+      table.sort(stale)
+      for _, peer in ipairs(stale) do
+        table.insert(lines, "    " .. peer .. "  (stale: card, no socket)")
       end
       table.insert(lines, "")
     end
 
-    local open, sent = {}, 0
+    local open, done = {}, 0
     for id, entry in pairs(registry) do
-      if entry.status == "sent" then
+      if OPEN_STATES[entry.state] then
         table.insert(open, { id = id, entry = entry })
+      else
+        done = done + 1
       end
-      sent = sent + 1
     end
+    table.sort(open, function(a, b) return a.entry.sent_at < b.entry.sent_at end)
 
     if #open > 0 then
-      table.insert(lines, "  open tasks:")
+      table.insert(lines, "  my tasks:")
       for _, t in ipairs(open) do
+        local age = os.time() - t.entry.sent_at
+        local is_stale = (t.entry.state == "submitted" or t.entry.state == "ack")
+          and age > STALE_AFTER
         table.insert(lines,
-          "    #" .. t.id .. " → " .. t.entry.to ..
-          "  (sent " .. tostring(os.time() - t.entry.sent_at) .. "s ago)")
+          "    #" .. t.id .. " → " .. t.entry.to
+          .. "  [" .. t.entry.state .. "] " .. maki.ui.humantime(age) .. " ago"
+          .. (is_stale and "  STALE" or ""))
         table.insert(lines, "      " .. t.entry.content_preview)
       end
     else
       table.insert(lines, "  no open tasks")
     end
+    if done > 0 then
+      table.insert(lines, "  " .. done .. " finished total")
+    end
 
-    if sent > #open then
-      table.insert(lines, "  " .. (sent - #open) .. " completed total")
+    local owed = {}
+    for id, entry in pairs(incoming) do
+      if not entry.answered then
+        table.insert(owed, { id = id, entry = entry })
+      end
+    end
+    if #owed > 0 then
+      table.sort(owed, function(a, b) return a.entry.received_at < b.entry.received_at end)
+      table.insert(lines, "  owed replies:")
+      for _, o in ipairs(owed) do
+        table.insert(lines, "    #" .. o.id .. " from " .. o.entry.from
+          .. "  " .. maki.ui.humantime(os.time() - o.entry.received_at) .. " ago")
+        table.insert(lines, "      " .. o.entry.content_preview)
+      end
     end
 
     maki.ui.flash(table.concat(lines, " | "))
@@ -536,7 +800,9 @@ Handle them as agent-to-agent communication:
 - Questions back to the sender: use intercom type="question".
 - You MAY produce brief normal text for progress notes — the user watches both panes.
 - Default to communicating with your orchestrator; talk to the user only when explicitly asked.
-- When you finish a task, send type="reply" with your result/summary so the orchestrator can review.]],
+- When you finish a task, send type="reply" with your result/summary so the orchestrator can review.
+- Pick a task up with type="status" state="working"; if you are blocked on the other side, send type="question" with reply_to so the task shows input_required.
+- Long content (build logs, dmesg, patch series): write it to a file and pass its absolute path in artifacts; the other session reads it from the shared filesystem.]],
 })
 
 -- ─── start ────────────────────────────────────────────────────────────────

@@ -2,7 +2,7 @@
 
 Agent-to-agent messaging between [maki](https://github.com/tontinton/maki) sessions on the same machine.
 
-Every maki session listens on a Unix socket named after its project directory. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
+Every maki session listens on a Unix socket named after its project directory. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Tasks carry an explicit state, each session publishes a small peer card beside its socket, and large payloads travel as file references. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
 
 ```
 ┌─ 📥 ← agent-gateway ──────────────────────────────────────┐
@@ -76,17 +76,19 @@ The `intercom` tool takes four fields:
 | `content`   | string | Message body; markdown is fine                                     |
 | `type`      | string | `task` (default), `reply`, `question` or `status`                  |
 | `reply_to`  | string | Task id for a `reply` or `status`                                  |
+| `state`     | string | Task state on a `reply`/`status` (see [Task state](#task-state))   |
+| `artifacts` | array  | Up to 8 `{path, note}` files instead of pasted content             |
 
 The target is the other session's peer name: the basename of its working directory, or the name it set with `MAKI_INTERCOM_NAME`. A full path works too and is reduced to its basename. Your own name is whichever of those two applies to you; `/intercom` prints it and says which rule produced it.
 
 Message types:
 
-- **task** — assign work; the sender gets a task id and can track the answer.
-- **reply** — answer a task and close it (`reply_to` = task id).
-- **question** — ask something without assigning work.
-- **status** — short progress note, also closes the task as acknowledged.
+- **task** — assign work; the sender gets a task id and tracks it to a terminal state.
+- **reply** — answer a task (`reply_to` = task id); closes it as `completed` unless another `state` is given.
+- **question** — ask something without assigning work; referencing a task marks it `input_required`.
+- **status** — short progress note; `state="working"` marks a task picked up.
 
-`/intercom` prints the session's socket, the peers that currently have a socket and the open tasks it sent.
+`/intercom` prints the session's socket, the peers on the wire with their roles, the state of every task it sent, and the received tasks it still owes an answer to.
 
 ### Example
 
@@ -110,6 +112,41 @@ intercom({
   content = "Two failures: test_login_refresh, test_retry_budget.",
 })
 ```
+
+## Task state, peer cards and artifacts
+
+Three ideas taken from agent-protocol designs (A2A), kept local: no HTTP, no auth, same JSON-per-line wire. They only add optional fields, so a peer running an older version of the plugin interoperates unchanged.
+
+### Task state
+
+A sent task is tracked from `submitted` through `working` to a terminal `completed`, `failed` or `cancelled`. A `question` carrying `reply_to` marks the task `input_required` — the receiving session is blocked and waiting on the other side. The state arrives on an optional `state` field of `reply`/`status` messages; without one the old behaviour applies (`status` acknowledged, `reply` done). Terminal states are never reopened, and `/intercom` lists open tasks with state and age, flagging anything still silent after five minutes as `STALE`.
+
+### Peer cards
+
+Once more than two sessions share a socket directory, "who is on the wire" stops being obvious. Each session writes a `<name>.card.json` next to its socket: name, cwd, project, socket path, start time, and the one-line role from `MAKI_INTERCOM_ROLE`:
+
+```sh
+MAKI_INTERCOM_ROLE="kernel/sched; runs the qemu nightly" maki
+```
+
+`/intercom` lists peers with their roles and marks cards left behind by dead sessions `(stale: card, no socket)` — there is no shutdown hook to clean up, so readers decide what is live. The role is read once at load; changing it means `/reload`.
+
+### Artifacts
+
+A build log, dmesg dump or patch series does not belong inside a 1 MiB message frame. Pass paths and let the receiver read the file from the shared filesystem:
+
+```lua
+intercom({
+  to = "qemu-harness",
+  type = "status",
+  reply_to = "a31f02",
+  state = "working",
+  content = "Boot failed on the third patch, oops attached.",
+  artifacts = { { path = "/work/logs/oops-0003.txt", note = "kernel oops after patch 3" } },
+})
+```
+
+Paths must be absolute, at most eight per message. Every received path is probed and rendered `[ok]` or `[missing]` — missing means the two sessions do not actually share that filesystem, and the box says so instead of letting the receiver hunt.
 
 ## Sharing one socket directory across containers
 
@@ -145,7 +182,8 @@ A stale `*.sock` left by a container that exited is removed when a session with 
 
 - Each session binds `<socket-dir>/<name>.sock` at plugin load. The name is `$MAKI_INTERCOM_NAME` when set, otherwise the basename of the working directory. The directory is `$MAKI_INTERCOM_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won for both.
 - A socket path longer than 100 bytes is warned about: `struct sockaddr_un` holds about 107 on Linux and 103 on macOS, which deep mount paths can exceed.
-- The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects.
+- The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects. Outgoing messages carry `v: 2` and the optional `state`/`artifacts` fields; receivers ignore unknown fields, so any version of the plugin talks to any other.
+- After binding its socket, a session writes a `<name>.card.json` beside it (see [Peer cards](#peer-cards)); a card failure is logged and the listener runs anyway.
 - An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
 - maki strips leading newlines from a user prompt and puts its `you>` label on the first line. The injected text therefore starts with a single space line, so the box begins on its own line and the top border stays aligned with the body.
 - If the prompt call fails, the plugin falls back to `maki.session.notify(..., { wake = true })` so the message is not lost.
@@ -156,9 +194,9 @@ A stale `*.sock` left by a container that exited is removed when a session with 
 
 | Permission      | Why                                                          |
 |-----------------|--------------------------------------------------------------|
-| `fs_read`       | Find the home directory for the socket folder                |
-| `fs_write`      | Create the folder and remove a stale socket file             |
-| `env`           | Read `MAKI_INTERCOM_DIR` and `MAKI_INTERCOM_NAME`              |
+| `fs_read`       | Find the home directory, read peer cards, probe artifact paths |
+| `fs_write`      | Create the folder, remove a stale socket file, write the peer card |
+| `env`           | Read `MAKI_INTERCOM_DIR`, `MAKI_INTERCOM_NAME`, `MAKI_INTERCOM_ROLE` |
 | `run`           | Bind and connect Unix sockets (`maki.net`)                   |
 | `agent`         | Start a turn in the receiving session                         |
 | `session_write` | Inject the message as a prompt                                |
@@ -178,7 +216,9 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 ## Limitations
 
 - Two sessions whose names collide share one socket: the second to load removes the first's socket file and binds over it, so messages meant for the first go to the second. Directory basenames collide easily — two checkouts both called `api`, or two containers both starting in `/work` — so set `MAKI_INTERCOM_NAME` on one of them. A reload of the same session is fine: it removes its own stale socket first.
-- The task registry is in memory per process. A restart forgets sent tasks; the message history stays in the session transcript.
+- The task registries — sent and received — are in memory per process. A restart forgets open tasks and owed replies; the message history stays in the session transcript.
+- A peer card is a load-time snapshot: a role change needs `/reload`, and a card left by a crashed session is labelled stale rather than removed.
+- Artifacts assume both sessions can see the same path. The `[missing]` marker is the tell when they cannot; there is no transfer and no fallback.
 - Unix only. Windows named pipes are not implemented.
 
 ## Related
@@ -187,15 +227,18 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Development
 
-Three standalone tests need only a Lua 5.4+ interpreter:
+Six standalone tests need only a Lua 5.4+ interpreter:
 
 ```sh
 lua tests/box.lua         # box renderer
 lua tests/socket_dir.lua  # socket directory resolution
 lua tests/peer_name.lua   # peer name resolution
+lua tests/lifecycle.lua   # task state transitions
+lua tests/artifacts.lua   # artifact validation and rendering
+lua tests/peer_card.lua   # peer cards
 ```
 
-Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component.
+Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component. `tests/lifecycle.lua` drives the transition table, including that wire messages without a `state` keep the pre-state behaviour and that terminal states are never reopened. `tests/artifacts.lua` checks the validator (absolute paths, entry limit, note truncation) and the `[ok]`/`[missing]` renderer with a stub probe. `tests/peer_card.lua` checks role trimming, card content when the cwd is unreadable, and that malformed card files are skipped.
 
 Repository layout:
 
@@ -205,6 +248,9 @@ plugin.toml           manifest and permission request
 tests/box.lua         standalone box renderer test
 tests/socket_dir.lua  standalone socket directory test
 tests/peer_name.lua   standalone peer name test
+tests/lifecycle.lua   standalone task state transition test
+tests/artifacts.lua   standalone artifact validation test
+tests/peer_card.lua   standalone peer card test
 ```
 
 ## Credits
