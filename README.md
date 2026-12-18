@@ -79,7 +79,7 @@ The `intercom` tool takes four fields:
 | `state`     | string | Task state on a `reply`/`status` (see [Task state](#task-state))   |
 | `artifacts` | array  | Up to 8 `{path, note}` files instead of pasted content             |
 
-The target is the other session's peer name: the basename of its working directory, or the name it set with `MAKI_INTERCOM_NAME`. A full path works too and is reduced to its basename. Your own name is whichever of those two applies to you; `/intercom` prints it and says which rule produced it.
+The target is the other session's peer name: the basename of its working directory, or the name it set with `MAKI_INTERCOM_NAME`. A full path works too and is reduced to its basename. The send target is validated with the same rule used for your own name: empty, `.`/`..`, or anything containing separators is refused with an error before any connect is attempted. Your own name is whichever of those two applies to you; `/intercom` prints it and says which rule produced it.
 
 Message types:
 
@@ -238,7 +238,7 @@ lua tests/artifacts.lua   # artifact validation and rendering
 lua tests/peer_card.lua   # peer cards
 ```
 
-Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component. `tests/lifecycle.lua` drives the transition table, including that wire messages without a `state` keep the pre-state behaviour and that terminal states are never reopened. `tests/artifacts.lua` checks the validator (absolute paths, entry limit, note truncation) and the `[ok]`/`[missing]` renderer with a stub probe. `tests/peer_card.lua` checks role trimming, card content when the cwd is unreadable, and that malformed card files are skipped.
+Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component, including send targets — `to` goes through the same validation after any path reduction. `tests/lifecycle.lua` drives the transition table, including that wire messages without a `state` keep the pre-state behaviour and that terminal states are never reopened. `tests/artifacts.lua` checks the validator (absolute paths, entry limit, note truncation) and the `[ok]`/`[missing]` renderer with a stub probe. `tests/peer_card.lua` checks role trimming, card content when the cwd is unreadable, and that malformed card files are skipped.
 
 Repository layout:
 

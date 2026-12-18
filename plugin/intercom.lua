@@ -56,6 +56,17 @@ local function valid_peer_name(name)
   return true
 end
 
+-- A send target may be a full path or a bare project directory name; both
+-- reduce to a peer name, which then has to pass valid_peer_name before it is
+-- allowed near socket_path(). Without that, to="../x" silently aims at a file
+-- outside the socket dir and the failure shows up as a confusing connect error.
+local function resolve_name(to)
+  if to:sub(1, 1) == "/" then
+    return maki.fs.basename(to)
+  end
+  return to
+end
+
 -- Returns the peer name and a short label for where it came from, the same
 -- pattern as socket_dir(). Sessions that would otherwise collide on their
 -- directory basename — two containers both starting in /work — set the env.
@@ -94,14 +105,6 @@ local function socket_dir()
 end
 
 local SOCKET_DIR, SOCKET_DIR_SOURCE = socket_dir()
-
-local function resolve_name(to)
-  -- Accept a full path or a bare project directory name.
-  if to:sub(1, 1) == "/" then
-    return maki.fs.basename(to)
-  end
-  return to
-end
 
 local function socket_path(name)
   return SOCKET_DIR .. "/" .. name .. ".sock"
@@ -597,7 +600,15 @@ Keep progress notes short — the user watches both panes visually.]],
   end,
 
   handler = function(input)
-    local target = resolve_name(input.to)
+    local target = type(input.to) == "string" and resolve_name(input.to)
+    if not valid_peer_name(target) then
+      return {
+        llm_output = "error: invalid target '" .. tostring(input.to) ..
+          "': expected the peer's name (its project directory basename or " ..
+          "MAKI_INTERCOM_NAME), one non-empty path component",
+        is_error = true,
+      }
+    end
     local path = socket_path(target)
     local msg_type = input.type or "task"
 
