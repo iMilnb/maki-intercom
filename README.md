@@ -115,11 +115,17 @@ intercom({
 
 ## Task state, peer cards and artifacts
 
-Three ideas taken from agent-protocol designs (A2A), kept local: no HTTP, no auth, same JSON-per-line wire. They only add optional fields, so a peer running an older version of the plugin interoperates unchanged.
+Three ideas taken from the A2A protocol, kept local. A2A's *transport* — HTTP, JSON-RPC, SSE, auth — is built for the opposite situation from this one: agents in different stacks, across organisational boundaries, reachable only over the network. Two makis in one container share a filesystem, a Unix socket and a human watching both panes; a transport layer would buy nothing. What was missing is A2A's coordination vocabulary, so that is what this takes, without the transport — the wire stays one JSON object per line. What each piece adds:
+
+- **Task state** — accountability: who owns a task, whether it is stuck, and what is owed back.
+- **Peer cards** — discoverability: who is on the wire and what they work on.
+- **Artifacts** — large payloads: dmesg, build logs and patch series travel as paths on the shared filesystem instead of as message bodies.
+
+All three only add optional fields, so a peer running an older version of the plugin interoperates unchanged.
 
 ### Task state
 
-A sent task is tracked from `submitted` through `working` to a terminal `completed`, `failed` or `cancelled`. A `question` carrying `reply_to` marks the task `input_required` — the receiving session is blocked and waiting on the other side. The state arrives on an optional `state` field of `reply`/`status` messages; without one the old behaviour applies (`status` acknowledged, `reply` done). Terminal states are never reopened, and `/intercom` lists open tasks with state and age, flagging anything still silent after five minutes as `STALE`.
+Before this, a task with no reply was indistinguishable from a task being worked on. A sent task is now tracked from `submitted` through `working` to a terminal `completed`, `failed` or `cancelled`. A `question` carrying `reply_to` marks the task `input_required` — the receiving session is blocked and waiting on the other side, which is the state long builds actually produce when they need input from the sender. The state arrives on an optional `state` field of `reply`/`status` messages; without one the old behaviour applies (`status` acknowledged, `reply` done). Terminal states are never reopened, and `/intercom` lists open tasks with state and age, flagging anything still silent after five minutes as `STALE`.
 
 ### Peer cards
 
