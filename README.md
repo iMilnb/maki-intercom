@@ -189,6 +189,36 @@ MAKI_INTERCOM_MODEL="IQ3_S" MAKI_INTERCOM_CAPS="grep,rename,log-triage" maki
 - `action="dispatch"` — send one task brief (`goal`, numbered `steps`, `avoid`, `report`). The brief renders as a rigid GOAL / STEPS / DO NOT / REPORT block, because puppet models follow numbered steps far better than prose and the REPORT line defines *done* before the work starts. A `light`-tier puppet additionally gets a `MUST DO` close-the-loop line inside its received box.
 - `action="status"` — rollup per `plan="name"`: finished/total, plus every open task with state, age and STALE flags. A task sitting at `input_required` is the master's to unblock; a STALE one gets one clearer resend, then the user is told.
 
+In practice the master's first call and one routed dispatch look like this — the tier notes arrive with the fleet, so the routing model cannot miss them:
+
+```lua
+maki_fleet({ action = "list" })
+-- fleet (you are the master):
+--   you: master  [strong]  ($MAKI_MASTER)
+--   iq3  live [light] — mechanical work only; exact steps, verify everything  model: IQ3_S  caps: grep,rename,log-triage
+--   iq4  live [medium] — smart but less precise than you; review what it reports  model: Qwen3-Coder-UD-IQ4_XS  caps: build,bisect,qemu
+--   your open tasks: 0
+
+maki_fleet({
+  action = "dispatch", plan = "boot-hang", to = "iq4",
+  goal = "Find the commit that introduced the qemu boot hang.",
+  steps = { "git bisect start v6.8 v6.7 in /work/linux",
+            "test each step with /work/boot.sh, log every run",
+            "stop at the first bad commit" },
+  avoid = { "do not push or rewrite history", "do not touch the host" },
+  report = "bad commit sha + one line why, dmesg as a file path",
+})
+-- the puppet receives a GOAL / STEPS / DO NOT / REPORT block, not prose
+```
+
+Later, with a second brief out to `iq3`, the campaign is one call:
+
+```lua
+maki_fleet({ action = "status", plan = "boot-hang" })
+--   plan "boot-hang": 1/2 finished — 1 completed, 1 input_required
+--     #c3d4e5 → iq4 [input_required] 6m ago
+```
+
 The loop itself is the existing plumbing: a dispatched task is injected into the puppet's session, its replies and states advance the task in the master's registry, artifacts come back as paths. What the plugin cannot do is start puppets — there is no process API — so `list` reports a stale card and you start that maki yourself. Plans live in memory like the task registries: a master restart forgets them.
 
 ## Sharing one socket directory across containers
