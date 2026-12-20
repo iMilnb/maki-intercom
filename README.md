@@ -2,7 +2,7 @@
 
 Agent-to-agent messaging between [maki](https://github.com/tontinton/maki) sessions on the same machine.
 
-Every maki session listens on a Unix socket named after its project directory. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Tasks carry an explicit state, each session publishes a small peer card beside its socket, and large payloads travel as file references. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
+Every maki session listens on a Unix socket named after its project directory. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Tasks carry an explicit state, each session publishes a small peer card beside its socket, and large payloads travel as file references. One session can opt into a master mode that decomposes orders and dispatches them to a fleet of puppet sessions. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
 
 ```
 ┌─ 📥 ← agent-gateway ──────────────────────────────────────┐
@@ -129,10 +129,15 @@ Before this, a task with no reply was indistinguishable from a task being worked
 
 ### Peer cards
 
-Once more than two sessions share a socket directory, "who is on the wire" stops being obvious. Each session writes a `<name>.card.json` next to its socket: name, cwd, project, socket path, start time, and the one-line role from `MAKI_INTERCOM_ROLE`:
+Once more than two sessions share a socket directory, "who is on the wire" stops being obvious. Each session writes a `<name>.card.json` next to its socket: name, cwd, project, socket path, start time, the one-line role from `MAKI_INTERCOM_ROLE`, and the capability metadata `MAKI_INTERCOM_TIER` (`strong`, `medium` or `light`), `MAKI_INTERCOM_MODEL` and `MAKI_INTERCOM_CAPS` used for fleet routing:
 
 ```sh
 MAKI_INTERCOM_ROLE="kernel/sched; runs the qemu nightly" maki
+
+# same, as a puppet of a stronger master
+MAKI_INTERCOM_ROLE="kernel/sched; runs the qemu nightly" \
+MAKI_INTERCOM_TIER=medium MAKI_INTERCOM_MODEL="Qwen3-Coder-UD-IQ4_XS" \
+MAKI_INTERCOM_CAPS="build,qemu,dmesg" maki
 ```
 
 `/intercom` lists peers with their roles and marks cards left behind by dead sessions `(stale: card, no socket)` — there is no shutdown hook to clean up, so readers decide what is live. The role is read once at load; changing it means `/reload`.
@@ -153,6 +158,38 @@ intercom({
 ```
 
 Paths must be absolute, at most eight per message. Every received path is probed and rendered `[ok]` or `[missing]` — missing means the two sessions do not actually share that filesystem, and the box says so instead of letting the receiver hunt.
+
+## Puppeting a fleet (maki-master)
+
+One session can take the master role: it receives orders from the user, decomposes them into small briefs and dispatches them to puppet sessions. Puppets are plain intercom peers — nothing new to install, and their sessions change nothing but a nudge when they are `light`-tier — while the master is the only session that gets the extra tool.
+
+```sh
+# master: the strongest model, the one the user talks to
+MAKI_MASTER=1 MAKI_INTERCOM_NAME=master MAKI_INTERCOM_TIER=strong maki
+
+# puppet: capable, but less precise than the master
+MAKI_INTERCOM_NAME=iq4 MAKI_INTERCOM_TIER=medium \
+MAKI_INTERCOM_MODEL="Qwen3-Coder-UD-IQ4_XS" MAKI_INTERCOM_CAPS="build,bisect,qemu" maki
+
+# puppet: mechanical work only
+MAKI_INTERCOM_NAME=iq3 MAKI_INTERCOM_TIER=light \
+MAKI_INTERCOM_MODEL="IQ3_S" MAKI_INTERCOM_CAPS="grep,rename,log-triage" maki
+```
+
+`MAKI_MASTER=1` registers the `maki_fleet` tool and a master-side prompt hint in that session only:
+
+- `action="list"` — live peers with tier, model and capabilities, plus stale cards. Each tier is annotated with what it means for the routing decision:
+
+  | Tier | What the master should assume |
+  |------|--------------------------------|
+  | `strong` | reasons at master level; open-ended work is fine |
+  | `medium` | smart but less precise than the master; review its output before accepting |
+  | `light` | mechanical only (greps, renames, formats, log triage); exact steps, verify everything |
+
+- `action="dispatch"` — send one task brief (`goal`, numbered `steps`, `avoid`, `report`). The brief renders as a rigid GOAL / STEPS / DO NOT / REPORT block, because puppet models follow numbered steps far better than prose and the REPORT line defines *done* before the work starts. A `light`-tier puppet additionally gets a `MUST DO` close-the-loop line inside its received box.
+- `action="status"` — rollup per `plan="name"`: finished/total, plus every open task with state, age and STALE flags. A task sitting at `input_required` is the master's to unblock; a STALE one gets one clearer resend, then the user is told.
+
+The loop itself is the existing plumbing: a dispatched task is injected into the puppet's session, its replies and states advance the task in the master's registry, artifacts come back as paths. What the plugin cannot do is start puppets — there is no process API — so `list` reports a stale card and you start that maki yourself. Plans live in memory like the task registries: a master restart forgets them.
 
 ## Sharing one socket directory across containers
 
@@ -202,7 +239,7 @@ A stale `*.sock` left by a container that exited is removed when a session with 
 |-----------------|--------------------------------------------------------------|
 | `fs_read`       | Find the home directory, read peer cards, probe artifact paths |
 | `fs_write`      | Create the folder, remove a stale socket file, write the peer card |
-| `env`           | Read `MAKI_INTERCOM_DIR`, `MAKI_INTERCOM_NAME`, `MAKI_INTERCOM_ROLE` |
+| `env`           | Read `MAKI_INTERCOM_DIR`, `MAKI_INTERCOM_NAME`, `MAKI_INTERCOM_ROLE`, `MAKI_INTERCOM_TIER`, `MAKI_INTERCOM_MODEL`, `MAKI_INTERCOM_CAPS`, `MAKI_MASTER` |
 | `run`           | Bind and connect Unix sockets (`maki.net`)                   |
 | `agent`         | Start a turn in the receiving session                         |
 | `session_write` | Inject the message as a prompt                                |
@@ -222,7 +259,8 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 ## Limitations
 
 - Two sessions whose names collide share one socket: the second to load removes the first's socket file and binds over it, so messages meant for the first go to the second. Directory basenames collide easily — two checkouts both called `api`, or two containers both starting in `/work` — so set `MAKI_INTERCOM_NAME` on one of them. A reload of the same session is fine: it removes its own stale socket first.
-- The task registries — sent and received — are in memory per process. A restart forgets open tasks and owed replies; the message history stays in the session transcript.
+- The task registries — sent and received — and the master's plans are in memory per process. A restart forgets open tasks, owed replies and plans; the message history stays in the session transcript.
+- A master cannot start its puppets: the plugin surface has no process API. `maki_fleet action="list"` reports stale cards; starting those sessions is a shell job.
 - A peer card is a load-time snapshot: a role change needs `/reload`, and a card left by a crashed session is labelled stale rather than removed.
 - Artifacts assume both sessions can see the same path. The `[missing]` marker is the tell when they cannot; there is no transfer and no fallback.
 - Unix only. Windows named pipes are not implemented.
@@ -233,7 +271,7 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Development
 
-Six standalone tests need only a Lua 5.4+ interpreter:
+Seven standalone tests need only a Lua 5.4+ interpreter:
 
 ```sh
 lua tests/box.lua         # box renderer
@@ -242,14 +280,15 @@ lua tests/peer_name.lua   # peer name resolution
 lua tests/lifecycle.lua   # task state transitions
 lua tests/artifacts.lua   # artifact validation and rendering
 lua tests/peer_card.lua   # peer cards
+lua tests/master.lua      # master mode helpers
 ```
 
-Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component, including send targets — `to` goes through the same validation after any path reduction. `tests/lifecycle.lua` drives the transition table, including that wire messages without a `state` keep the pre-state behaviour and that terminal states are never reopened. `tests/artifacts.lua` checks the validator (absolute paths, entry limit, note truncation) and the `[ok]`/`[missing]` renderer with a stub probe. `tests/peer_card.lua` checks role trimming, card content when the cwd is unreadable, and that malformed card files are skipped.
+Each test extracts its section from `plugin/intercom.lua` and stubs the `maki` APIs it touches. `tests/box.lua` stubs the two `maki.ui` width helpers and checks that every line of every box has the same display width. `tests/socket_dir.lua` checks the override, home and fallback branches — including that an ungranted `env` permission degrades to the default path instead of failing to load. `tests/peer_name.lua` checks the same for the peer name, plus the names that are rejected because they are not one path component, including send targets — `to` goes through the same validation after any path reduction. `tests/lifecycle.lua` drives the transition table, including that wire messages without a `state` keep the pre-state behaviour and that terminal states are never reopened. `tests/artifacts.lua` checks the validator (absolute paths, entry limit, note truncation) and the `[ok]`/`[missing]` renderer with a stub probe. `tests/peer_card.lua` checks role trimming, card content when the cwd is unreadable, and that malformed card files are skipped. `tests/master.lua` checks master-mode detection, plan names, brief lists and formatting, and plan aggregation over an injected task registry.
 
 Repository layout:
 
 ```
-plugin/intercom.lua   entry file: tool, command, prompt hint, listener
+plugin/intercom.lua   entry file: tools, commands, prompt hints, listener
 plugin.toml           manifest and permission request
 tests/box.lua         standalone box renderer test
 tests/socket_dir.lua  standalone socket directory test
@@ -257,6 +296,7 @@ tests/peer_name.lua   standalone peer name test
 tests/lifecycle.lua   standalone task state transition test
 tests/artifacts.lua   standalone artifact validation test
 tests/peer_card.lua   standalone peer card test
+tests/master.lua      standalone master mode test
 ```
 
 ## Credits

@@ -23,3 +23,5 @@ jobs:
         run: lua5.4 tests/artifacts.lua
       - name: Test peer cards
         run: lua5.4 tests/peer_card.lua
+      - name: Test master mode
+        run: lua5.4 tests/master.lua

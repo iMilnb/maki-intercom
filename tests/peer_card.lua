@@ -12,15 +12,23 @@ local code = src:sub(start, stop - 1)
 -- helpers it calls arrive as globals in the loaded chunk, exactly like the
 -- plugin resolves them as upvalues.
 ROLE_ENV = "MAKI_INTERCOM_ROLE"
+TIER_ENV = "MAKI_INTERCOM_TIER"
+CAPS_ENV = "MAKI_INTERCOM_CAPS"
+MODEL_ENV = "MAKI_INTERCOM_MODEL"
 MAX_ROLE_LEN = 80
+MAX_CAPS_LEN = 120
+MAX_MODEL_LEN = 40
 SOCKET_DIR = "/shared/intercom"
 PEER_NAME = "sched"
 
-local ENV, DENY_ENV, CWD, CARDS, FILES
+local ENV, TIER, CAPS, MODEL, DENY_ENV, CWD, CARDS, FILES, WARNN
 maki = {
   uv = {
-    os_getenv = function()
+    os_getenv = function(name)
       if DENY_ENV then error("permission denied: 'env' not granted for this plugin") end
+      if name == TIER_ENV then return TIER end
+      if name == CAPS_ENV then return CAPS end
+      if name == MODEL_ENV then return MODEL end
       return ENV
     end,
     cwd = function() return CWD end,
@@ -45,6 +53,7 @@ maki = {
       return { role = "stub" }
     end,
   },
+  log = { warn = function() WARNN = (WARNN or 0) + 1 end },
 }
 
 -- Not part of the extracted range; defined here as the plugin's own versions
@@ -61,9 +70,9 @@ end
 local socket_path = function(name) return SOCKET_DIR .. "/" .. name .. ".sock" end
 _G.socket_path = socket_path
 
-local peer_role, card_path, card_table, write_card, read_cards =
+local peer_role, peer_tier, peer_caps, peer_model, card_path, card_table, write_card, read_cards =
   assert(load(code .. [[
-return peer_role, card_path, card_table, write_card, read_cards]], "cards"))()
+return peer_role, peer_tier, peer_caps, peer_model, card_path, card_table, write_card, read_cards]], "cards"))()
 
 local failed = 0
 local function check(ok, desc)
@@ -81,6 +90,33 @@ ENV, DENY_ENV = "anything", true
 check(peer_role() == "", "ungranted env degrades to empty")
 ENV, DENY_ENV = nil, false
 
+-- Tier: only strong/medium/light survive; anything else is warned away so a
+-- master never routes against a tier it cannot interpret.
+TIER = nil
+check(peer_tier() == "", "unset tier is empty")
+TIER = "  Medium "
+check(peer_tier() == "medium", "tier trimmed and lowercased")
+WARNN = 0
+TIER = "iq4-xs"
+check(peer_tier() == "" and WARNN == 1, "unknown tier warned away and left empty")
+ENV, DENY_ENV = "anything", true
+check(peer_tier() == "", "ungranted env degrades tier to empty")
+ENV, DENY_ENV, TIER = nil, false, nil
+
+-- Caps and model: single line, trimmed, truncated to their limits.
+CAPS = nil
+MODEL = nil
+check(peer_caps() == "" and peer_model() == "", "unset caps and model are empty")
+CAPS = " build,qemu,git "
+check(peer_caps() == "build,qemu,git", "caps trimmed")
+CAPS = string.rep("c", MAX_CAPS_LEN + 50)
+check(#peer_caps() == MAX_CAPS_LEN, "caps truncated to the limit")
+MODEL = "  Qwen3-Coder-UD-IQ4_XS  "
+check(peer_model() == "Qwen3-Coder-UD-IQ4_XS", "model trimmed")
+MODEL = string.rep("m", MAX_MODEL_LEN + 20)
+check(#peer_model() == MAX_MODEL_LEN, "model truncated to the limit")
+CAPS, MODEL = nil, nil
+
 -- Card name/path follow the peer, never the cwd basename.
 check(card_path("sched") == "/shared/intercom/sched.card.json", "card path sits beside the socket")
 
@@ -92,6 +128,14 @@ card = card_table()
 check(card.project == "linux-sched" and card.cwd == CWD, "card carries cwd and project")
 check(card.socket == "/shared/intercom/sched.sock", "card socket matches the listener path")
 check(type(card.started_at) == "number", "card carries a start timestamp")
+check(card.tier == "" and card.caps == "" and card.model == "", "capability fields empty when unset")
+
+-- With the env set, the card carries what a master needs to route by it.
+ENV, TIER, CAPS, MODEL = "kernel/sched", "medium", "build,qemu", "Qwen3-UD-IQ4_XS"
+card = card_table()
+check(card.tier == "medium" and card.caps == "build,qemu" and card.model == "Qwen3-UD-IQ4_XS",
+  "card carries tier, caps and model for the master")
+ENV, TIER, CAPS, MODEL = nil, nil, nil, nil
 
 -- Writing the card reaches the right path.
 check(write_card() == nil and WRITE_PATH == "/shared/intercom/sched.card.json", "write_card targets the card path")

@@ -2,7 +2,9 @@ min_maki_version = "0.7.4"
 
 # fs_read:  locate the home directory, read peer cards, probe artifact paths
 # fs_write: create the folder, remove stale socket files, write the peer card
-# env:      read MAKI_INTERCOM_DIR (shared mount), MAKI_INTERCOM_NAME (peer name), MAKI_INTERCOM_ROLE (card role)
+# env:      read MAKI_INTERCOM_DIR (shared mount), MAKI_INTERCOM_NAME (peer name), MAKI_INTERCOM_ROLE (card role),
+#           MAKI_INTERCOM_TIER / MAKI_INTERCOM_MODEL / MAKI_INTERCOM_CAPS (card capability metadata),
+#           MAKI_MASTER (master mode: fleet tool + planning)
 # run:      bind and connect Unix sockets (maki.net)
 # agent + session_write: inject an incoming message as a prompt
 [permissions]

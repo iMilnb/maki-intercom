@@ -17,6 +17,10 @@ local SOCKET_DIR_NAME = "intercom"
 local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
 local NAME_ENV = "MAKI_INTERCOM_NAME"
 local ROLE_ENV = "MAKI_INTERCOM_ROLE"
+local TIER_ENV = "MAKI_INTERCOM_TIER"
+local CAPS_ENV = "MAKI_INTERCOM_CAPS"
+local MODEL_ENV = "MAKI_INTERCOM_MODEL"
+local MASTER_ENV = "MAKI_MASTER"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
 local MAX_BOX_WIDTH = 70   -- total terminal cells, borders included
 local MIN_BOX_INNER = 16   -- keep tiny messages from collapsing
@@ -24,11 +28,18 @@ local MAX_MESSAGE_BYTES = 1024 * 1024
 local MAX_ARTIFACTS = 8
 local MAX_ARTIFACT_NOTE = 120
 local MAX_ROLE_LEN = 80
+local MAX_CAPS_LEN = 120
+local MAX_MODEL_LEN = 40
+local MAX_PLAN_LEN = 40
+local MAX_BRIEF_STEPS = 8
+local MAX_BRIEF_AVOID = 4
 
--- Sent tasks: task_id → { to, sent_at, state, content_preview }
+-- Sent tasks: task_id → { to, sent_at, state, content_preview, plan }
 local registry = {}
 -- Received tasks we have not answered yet: task_id → { from, received_at, answered, content_preview }
 local incoming = {}
+-- Plans (master side): plan name → { created_at, task_ids = { id, ... } }
+local plans = {}
 local counter = 0
 
 -- ─── helpers ──────────────────────────────────────────────────────────────
@@ -233,6 +244,51 @@ local function recv_json(conn)
   return decoded
 end
 
+-- The header line of a task message, shared by the outgoing box and the
+-- incoming one so both sides show the same "[task #id · plan p]" tag.
+local function task_header(msg)
+  local line = ""
+  if type(msg.id) == "string" and msg.id ~= "" then
+    line = "[" .. tostring(msg.type or "task") .. " #" .. msg.id
+    if type(msg.plan) == "string" and msg.plan ~= "" then
+      line = line .. " · plan " .. msg.plan
+    end
+    line = line .. "]"
+  elseif type(msg.reply_to) == "string" and msg.reply_to ~= "" then
+    line = "[reply to #" .. msg.reply_to .. "]"
+  end
+  return line
+end
+
+-- Connect, send, close in one place so no validation path can leak a live
+-- connection. Returns an error string, nil on success.
+local function deliver(target, msg)
+  local conn, err = maki.net.connect_unix(socket_path(target), { timeout = 10 })
+  if not conn then
+    return "cannot reach '" .. target .. "': " .. (err or "?")
+      .. "\nIs maki running in that project with the intercom plugin?"
+  end
+  local serr = send_json(conn, msg)
+  conn:close()
+  if serr then return "send failed: " .. serr end
+  return nil
+end
+
+-- Box an outgoing message the way the tool result renders it.
+local function send_box(msg)
+  local label = "📤 → " .. tostring(msg.to)
+  local box_body = ""
+  local header = task_header(msg)
+  if header ~= "" then box_body = header .. "\n" end
+  box_body = box_body .. tostring(msg.content or "")
+
+  local buf = maki.ui.buf()
+  for line in make_box(label, box_body):gmatch("([^\n]*)\n?") do
+    if line ~= "" then buf:line(line) end
+  end
+  return buf
+end
+
 -- ─── task state ───────────────────────────────────────────────────────────
 -- Sent tasks are tracked from send to a terminal state, borrowing the task
 -- lifecycle of agent-protocol designs (A2A) without the HTTP transport.
@@ -328,6 +384,48 @@ local function peer_role()
   return role
 end
 
+-- Capability metadata for a master routing work between sessions of unequal
+-- strength. The tier says how much to trust the output, not just which model
+-- answers:
+--   strong — peer reasons at master level; hand it open-ended reasoning
+--   medium — capable but less precise than a stronger peer; review results
+--   light  — mechanical work only (greps, renames, formats, log triage);
+--            exact steps, verify everything it reports back
+local TIERS = { strong = true, medium = true, light = true }
+
+local function peer_tier()
+  local ok, override = pcall(maki.uv.os_getenv, TIER_ENV)
+  if not ok or override == nil then return "" end
+  local tier = tostring(override):match("^%s*(.-)%s*$"):lower()
+  if tier == "" then return "" end
+  if TIERS[tier] then return tier end
+  maki.log.warn("intercom: ignoring " .. TIER_ENV .. " '" .. tostring(override)
+    .. "': expected strong, medium or light")
+  return ""
+end
+
+local function peer_caps()
+  local ok, override = pcall(maki.uv.os_getenv, CAPS_ENV)
+  if not ok or override == nil then return "" end
+  local caps = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+  if #caps > MAX_CAPS_LEN then caps = caps:sub(1, MAX_CAPS_LEN) end
+  return caps
+end
+
+-- Free-form model label ("Qwen3-Coder-UD-IQ4_XS"), so a master sees the
+-- actual model next to the tier instead of guessing from the peer name.
+local function peer_model()
+  local ok, override = pcall(maki.uv.os_getenv, MODEL_ENV)
+  if not ok or override == nil then return "" end
+  local model = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+  if #model > MAX_MODEL_LEN then model = model:sub(1, MAX_MODEL_LEN) end
+  return model
+end
+
+-- Cached for the incoming handler: a light-tier session gets a stronger
+-- close-the-loop nudge on every task it receives.
+local PEER_TIER = peer_tier()
+
 local function card_path(name)
   return SOCKET_DIR .. "/" .. name .. ".card.json"
 end
@@ -341,6 +439,9 @@ local function card_table()
     cwd = type(cwd) == "string" and cwd or nil,
     socket = socket_path(PEER_NAME),
     role = peer_role(),
+    tier = peer_tier(),
+    caps = peer_caps(),
+    model = peer_model(),
     started_at = os.time(),
   }
 end
@@ -369,6 +470,20 @@ local function read_cards(sock_names)
     end
   end
   return cards, live
+end
+
+-- Reachable peers by socket file, sorted; empty when the directory cannot be
+-- read. Shared by /intercom and the fleet view.
+local function socket_names()
+  local names = {}
+  local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
+  if files then
+    for _, f in ipairs(files) do
+      names[#names + 1] = f:match("(.*)%.sock") or f
+    end
+    table.sort(names)
+  end
+  return names
 end
 
 -- ─── incoming handler ─────────────────────────────────────────────────────
@@ -419,16 +534,19 @@ local function handle_incoming(conn)
   }
   local label = label_map[msg_type] or ("📥 ← " .. from)
 
-  -- Header line with the task id, if the sender supplied one.
-  local task_line = ""
-  if msg.id then
-    task_line = "[" .. msg_type .. " #" .. msg.id .. "]"
-  elseif msg.reply_to then
-    task_line = "[reply to #" .. msg.reply_to .. "]"
-  end
+  -- Header line with the task id and plan, if the sender supplied one.
+  local task_line = task_header(msg)
   local body = ""
   if task_line ~= "" then body = task_line .. "\n" end
   body = body .. tostring(msg.content or "")
+  -- A light-tier model reliably forgets to close its loop; saying it once
+  -- more, inside the box it is reading, is what keeps the master's task
+  -- from hanging open.
+  if msg_type == "task" and PEER_TIER == "light"
+      and type(msg.id) == "string" and msg.id ~= "" then
+    body = body .. "\n[MUST DO before finishing: intercom type=\"reply\" reply_to=\""
+      .. msg.id .. "\" state=completed (or failed). Never end without this reply.]"
+  end
   if type(msg.artifacts) == "table" and #msg.artifacts > 0 then
     body = body .. "\n" .. table.concat(
       format_artifacts(msg.artifacts, maki.fs.metadata), "\n")
@@ -609,17 +727,7 @@ Keep progress notes short — the user watches both panes visually.]],
         is_error = true,
       }
     end
-    local path = socket_path(target)
     local msg_type = input.type or "task"
-
-    local conn, err = maki.net.connect_unix(path, { timeout = 10 })
-    if not conn then
-      return {
-        llm_output = "error: cannot reach '" .. target .. "': " .. (err or "?") ..
-          "\nIs maki running in that project with the intercom plugin?",
-        is_error = true,
-      }
-    end
 
     local msg = {
       from = PEER_NAME,
@@ -653,45 +761,35 @@ Keep progress notes short — the user watches both panes visually.]],
 
     if msg_type == "task" then
       msg.id = short_id()
+    elseif input.reply_to then
+      msg.reply_to = input.reply_to
+    end
+
+    -- Everything is validated before the connection opens, and the registry
+    -- only records messages that actually went out.
+    local derr = deliver(target, msg)
+    if derr then
+      return { llm_output = "error: " .. derr, is_error = true }
+    end
+
+    if msg.id then
       registry[msg.id] = {
         to = target,
         sent_at = os.time(),
         state = "submitted",
         content_preview = (input.content or ""):sub(1, 80),
       }
-    elseif input.reply_to then
-      msg.reply_to = input.reply_to
-      local owed = incoming[input.reply_to]
+    elseif msg.reply_to then
+      local owed = incoming[msg.reply_to]
       if owed and msg_type == "reply" then owed.answered = true end
-    end
-
-    local serr = send_json(conn, msg)
-    conn:close()
-    if serr then
-      return { llm_output = "error: send failed: " .. serr, is_error = true }
     end
 
     local task_id = msg.id or input.reply_to or "?"
     local response = "✓ " .. msg_type .. " #" .. task_id .. " → " .. target
 
-    local label = "📤 → " .. target
-    local box_body = ""
-    if msg.id then
-      box_body = "[" .. msg_type .. " #" .. msg.id .. "]"
-    elseif msg.reply_to then
-      box_body = "[reply to #" .. msg.reply_to .. "]"
-    end
-    if box_body ~= "" then box_body = box_body .. "\n" end
-    box_body = box_body .. input.content
-
-    local buf = maki.ui.buf()
-    for line in make_box(label, box_body):gmatch("([^\n]*)\n?") do
-      if line ~= "" then buf:line(line) end
-    end
-
     return {
       llm_output = response,
-      body = buf,
+      body = send_box(msg),
     }
   end,
 })
@@ -714,22 +812,24 @@ maki.api.register_command({
 
     -- The sockets say who is reachable; the cards say who and what they
     -- own. A card without a socket is left over from a dead session.
-    local sock_files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
-    local sock_names = {}
-    if sock_files then
-      for _, f in ipairs(sock_files) do
-        sock_names[#sock_names + 1] = f:match("(.*)%.sock") or f
-      end
-      table.sort(sock_names)
-    end
+    local sock_names = socket_names()
     local cards, live = read_cards(sock_names)
     if #sock_names > 0 or next(cards) then
       table.insert(lines, "  peers:")
       for _, peer in ipairs(sock_names) do
         local card = cards[peer]
         local extra = ""
+        if card and type(card.tier) == "string" and card.tier ~= "" then
+          extra = extra .. "  [" .. card.tier .. "]"
+        end
+        if card and type(card.model) == "string" and card.model ~= "" then
+          extra = extra .. " " .. card.model
+        end
         if card and type(card.role) == "string" and card.role ~= "" then
           extra = extra .. "  " .. card.role
+        end
+        if card and type(card.caps) == "string" and card.caps ~= "" then
+          extra = extra .. "  caps: " .. card.caps
         end
         if card and type(card.project) == "string" and card.project ~= peer then
           extra = extra .. "  (project " .. card.project .. ")"
@@ -766,6 +866,8 @@ maki.api.register_command({
         table.insert(lines,
           "    #" .. t.id .. " → " .. t.entry.to
           .. "  [" .. t.entry.state .. "] " .. maki.ui.humantime(age) .. " ago"
+          .. (type(t.entry.plan) == "string" and t.entry.plan ~= ""
+               and "  plan:" .. t.entry.plan or "")
           .. (is_stale and "  STALE" or ""))
         table.insert(lines, "      " .. t.entry.content_preview)
       end
@@ -815,6 +917,359 @@ Handle them as agent-to-agent communication:
 - Pick a task up with type="status" state="working"; if you are blocked on the other side, send type="question" with reply_to so the task shows input_required.
 - Long content (build logs, dmesg, patch series): write it to a file and pass its absolute path in artifacts; the other session reads it from the shared filesystem.]],
 })
+
+-- ─── master mode ──────────────────────────────────────────────────────────
+-- maki-master: one session (MAKI_MASTER=1) takes orders from the user,
+-- decomposes them into small briefs and dispatches them to puppet sessions,
+-- which are plain intercom peers needing no changes. Puppets describe what
+-- they are with MAKI_INTERCOM_TIER (strong|medium|light), MAKI_INTERCOM_MODEL
+-- and MAKI_INTERCOM_CAPS; the master reads the cards and routes by that.
+
+local function master_mode()
+  local ok, override = pcall(maki.uv.os_getenv, MASTER_ENV)
+  if not ok or override == nil then return false end
+  local v = tostring(override):match("^%s*(.-)%s*$"):lower()
+  return v == "1" or v == "true" or v == "yes" or v == "on"
+end
+
+local MASTER = master_mode()
+
+-- Plan names stay short and single-line; they appear in boxes and rollups.
+local function normalise_plan(v)
+  if v == nil then return nil end
+  if type(v) ~= "string" then return nil, "plan must be a string" end
+  local plan = v:match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+  if plan == "" then return nil end
+  if #plan > MAX_PLAN_LEN then plan = plan:sub(1, MAX_PLAN_LEN) end
+  return plan
+end
+
+local function normalise_list(v, name, limit)
+  if v == nil then return {} end
+  if type(v) ~= "table" then return nil, name .. " must be an array of strings" end
+  local out = {}
+  for _, s in ipairs(v) do
+    if type(s) ~= "string" then return nil, name .. " must contain only strings" end
+    local t = s:match("^%s*(.-)%s*$")
+    if t ~= "" then
+      if #out >= limit then
+        return nil, name .. " is limited to " .. limit .. " entries"
+      end
+      out[#out + 1] = t
+    end
+  end
+  return out
+end
+
+-- Briefs are rigid on purpose: puppets run smaller models that follow
+-- explicit numbered steps far better than prose, and the REPORT line fixes
+-- what "done" looks like before any work starts.
+local function format_brief(b)
+  local lines = { "GOAL: " .. b.goal }
+  if #b.steps > 0 then
+    table.insert(lines, "")
+    table.insert(lines, "STEPS:")
+    for i, s in ipairs(b.steps) do
+      table.insert(lines, "  " .. i .. ". " .. s)
+    end
+  end
+  if #b.avoid > 0 then
+    table.insert(lines, "")
+    table.insert(lines, "DO NOT:")
+    for _, s in ipairs(b.avoid) do
+      table.insert(lines, "  - " .. s)
+    end
+  end
+  table.insert(lines, "")
+  table.insert(lines, "REPORT: "
+    .. (b.report ~= "" and b.report or "short summary of what changed"))
+  return table.concat(lines, "\n")
+end
+
+-- Aggregate one plan against the task registry. Tables and `now` are
+-- injected so the aggregation is testable without a clock or sleeps.
+local function plan_summary(plans_tbl, registry_tbl, plan_id, now)
+  local p = plans_tbl[plan_id]
+  if not p then return nil end
+  local s = {
+    plan = plan_id, total = 0, stale = 0, open = {},
+    submitted = 0, working = 0, input_required = 0,
+    completed = 0, failed = 0, cancelled = 0,
+  }
+  for _, id in ipairs(p.task_ids) do
+    local e = registry_tbl[id]
+    if e and s[e.state] ~= nil then
+      s[e.state] = s[e.state] + 1
+      s.total = s.total + 1
+      local age = now - e.sent_at
+      if (e.state == "submitted" or e.state == "ack") and age > STALE_AFTER then
+        s.stale = s.stale + 1
+      end
+      if OPEN_STATES[e.state] then
+        table.insert(s.open, { id = id, entry = e, age = age })
+      end
+    end
+  end
+  table.sort(s.open, function(a, b) return a.entry.sent_at < b.entry.sent_at end)
+  return s
+end
+
+if MASTER then
+  -- What a tier means for routing decisions, shown next to every peer so
+  -- the model doing the routing cannot miss the difference between "smart
+  -- but less precise than me" and "mechanical, verify everything".
+  local TIER_NOTE = {
+    strong = "reasons at your level; open-ended work is fine",
+    medium = "smart but less precise than you; review what it reports",
+    light = "mechanical work only; exact steps, verify everything",
+  }
+
+  local function fleet_list()
+    local lines = { "fleet (you are the master):" }
+    lines[#lines + 1] = "  you: " .. PEER_NAME
+      .. (PEER_TIER ~= "" and (" [" .. PEER_TIER .. "]") or "")
+      .. "  ($" .. MASTER_ENV .. ")"
+    local sock_names = socket_names()
+    local cards, live = read_cards(sock_names)
+    local count = 0
+    for _, peer in ipairs(sock_names) do
+      if peer ~= PEER_NAME then
+        count = count + 1
+        local card = cards[peer] or {}
+        local tier = type(card.tier) == "string" and card.tier or ""
+        local line = "  " .. peer .. "  live"
+        if tier ~= "" then
+          line = line .. " [" .. tier .. "]"
+          if TIER_NOTE[tier] then line = line .. " — " .. TIER_NOTE[tier] end
+        else
+          line = line .. " [unknown tier — ask it or set " .. TIER_ENV .. "]"
+        end
+        if type(card.model) == "string" and card.model ~= "" then
+          line = line .. "  model: " .. card.model
+        end
+        if type(card.caps) == "string" and card.caps ~= "" then
+          line = line .. "  caps: " .. card.caps
+        end
+        lines[#lines + 1] = line
+      end
+    end
+    local stale = {}
+    for peer in pairs(cards) do
+      if not live[peer] and peer ~= PEER_NAME then stale[#stale + 1] = peer end
+    end
+    table.sort(stale)
+    for _, peer in ipairs(stale) do
+      count = count + 1
+      lines[#lines + 1] = "  " .. peer .. "  STALE — card but no socket; its maki is not running"
+    end
+    if count == 0 then
+      lines[#lines + 1] = "  (no peers on the wire; start puppet makis with the plugin)"
+    end
+    local open_total = 0
+    for _, e in pairs(registry) do
+      if OPEN_STATES[e.state] then open_total = open_total + 1 end
+    end
+    lines[#lines + 1] = "  your open tasks: " .. open_total
+    return lines
+  end
+
+  local function plan_status_line(name)
+    local s = plan_summary(plans, registry, name, os.time())
+    local finished = s.completed + s.failed + s.cancelled
+    local parts = {}
+    if s.completed > 0 then parts[#parts + 1] = s.completed .. " completed" end
+    if s.failed > 0 then parts[#parts + 1] = s.failed .. " failed" end
+    if s.cancelled > 0 then parts[#parts + 1] = s.cancelled .. " cancelled" end
+    if s.working > 0 then parts[#parts + 1] = s.working .. " working" end
+    if s.submitted > 0 then parts[#parts + 1] = s.submitted .. " submitted" end
+    if s.input_required > 0 then parts[#parts + 1] = s.input_required .. " input_required" end
+    if s.stale > 0 then parts[#parts + 1] = s.stale .. " STALE" end
+    local out = { '  plan "' .. name .. '": ' .. finished .. "/" .. s.total
+      .. " finished" .. (#parts > 0 and " — " .. table.concat(parts, ", ") or "") }
+    for _, t in ipairs(s.open) do
+      local is_stale = (t.entry.state == "submitted" or t.entry.state == "ack")
+        and t.age > STALE_AFTER
+      out[#out + 1] = "    #" .. t.id .. " → " .. t.entry.to .. " [" .. t.entry.state .. "]"
+        .. " " .. maki.ui.humantime(t.age) .. " ago" .. (is_stale and "  STALE" or "")
+    end
+    return table.concat(out, "\n")
+  end
+
+  maki.api.register_tool({
+    name = "maki_fleet",
+    permission = "run",
+    description = [[Orchestrate puppet maki sessions as the master (this session runs with MAKI_MASTER=1).
+
+action="list" — the fleet: every live peer with its tier, model and capabilities, plus stale cards. Tiers say how much to trust each peer: strong reasons at your level; medium is smart but less precise than you, review its results; light is mechanical work only, needs exact steps and gets everything verified.
+
+action="dispatch" — send one structured task brief (goal, steps, avoid, report) to a peer. Puppets run weaker models than you: keep each brief small, concrete and verifiable. Large payloads go in files; name the paths in steps/report, do not paste them.
+
+action="status" — rollup per plan: finished/total, and every open task with state, age and STALE flags.
+
+Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck input_required or STALE need you: answer the question, or resend one clearer brief — then escalate to the user.]],
+
+    schema = {
+      type = "object",
+      properties = {
+        action = {
+          type = "string",
+          enum = { "list", "dispatch", "status" },
+          description = "Default: list.",
+          required = true,
+        },
+        plan = {
+          type = "string",
+          description = "Campaign name grouping dispatched tasks (max 40 chars). With status: inspect one plan.",
+        },
+        to = {
+          type = "string",
+          description = "dispatch: peer name from action=list.",
+        },
+        goal = {
+          type = "string",
+          description = "dispatch: one sentence — what to achieve and what done looks like.",
+        },
+        steps = {
+          type = "array",
+          maxItems = 8,
+          items = { type = "string" },
+          description = "dispatch: ordered concrete steps; weaker models follow numbered steps far better than prose.",
+        },
+        avoid = {
+          type = "array",
+          maxItems = 4,
+          items = { type = "string" },
+          description = "dispatch: what NOT to do (scope limits, forbidden files or commands).",
+        },
+        report = {
+          type = "string",
+          description = "dispatch: exactly what the puppet's reply must contain.",
+        },
+      },
+      required = { "action" },
+    },
+
+    header = function(input)
+      local buf = maki.ui.buf()
+      buf:line("fleet: " .. (input.action or "list")
+        .. (input.to and (" → " .. input.to) or "")
+        .. (input.plan and ("  (plan " .. input.plan .. ")") or ""))
+      return buf
+    end,
+
+    handler = function(input)
+      local action = input.action or "list"
+
+      if action == "dispatch" then
+        local target = type(input.to) == "string" and resolve_name(input.to)
+        if not valid_peer_name(target) then
+          return {
+            llm_output = "error: invalid target '" .. tostring(input.to)
+              .. "': run action=list for the fleet",
+            is_error = true,
+          }
+        end
+        if type(input.goal) ~= "string" or input.goal:match("%S") == nil then
+          return { llm_output = "error: dispatch needs a non-empty goal", is_error = true }
+        end
+        local steps, e1 = normalise_list(input.steps, "steps", MAX_BRIEF_STEPS)
+        local avoid, e2 = normalise_list(input.avoid, "avoid", MAX_BRIEF_AVOID)
+        local plan, e3 = normalise_plan(input.plan)
+        local verr = e1 or e2 or e3
+        if verr then
+          return { llm_output = "error: " .. verr, is_error = true }
+        end
+        local report = ""
+        if input.report ~= nil then
+          if type(input.report) ~= "string" then
+            return { llm_output = "error: report must be a string", is_error = true }
+          end
+          report = input.report:match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+        end
+        local goal = input.goal:match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+        if #goal > MAX_CAPS_LEN * 2 then goal = goal:sub(1, MAX_CAPS_LEN * 2) end
+
+        local msg = {
+          from = PEER_NAME,
+          to = target,
+          type = "task",
+          content = format_brief({ goal = goal, steps = steps, avoid = avoid, report = report }),
+          v = 2,
+          ts = os.time(),
+          plan = plan,
+          id = short_id(),
+        }
+        local derr = deliver(target, msg)
+        if derr then
+          return { llm_output = "error: " .. derr, is_error = true }
+        end
+        registry[msg.id] = {
+          to = target,
+          sent_at = os.time(),
+          state = "submitted",
+          content_preview = goal:sub(1, 80),
+          plan = plan,
+        }
+        if plan then
+          plans[plan] = plans[plan] or { created_at = os.time(), task_ids = {} }
+          table.insert(plans[plan].task_ids, msg.id)
+        end
+        return {
+          llm_output = "✓ task #" .. msg.id .. " → " .. target
+            .. (plan and ("  (plan " .. plan .. ")") or ""),
+          body = send_box(msg),
+        }
+      end
+
+      if action == "status" then
+        local names = {}
+        if input.plan ~= nil then
+          local plan, perr = normalise_plan(input.plan)
+          if perr then return { llm_output = "error: " .. perr, is_error = true } end
+          if not plan or not plans[plan] then
+            return {
+              llm_output = "error: unknown plan: " .. tostring(input.plan)
+                .. ' (dispatch with plan="name" first)',
+              is_error = true,
+            }
+          end
+          names = { plan }
+        else
+          for n in pairs(plans) do names[#names + 1] = n end
+          table.sort(names)
+          if #names == 0 then
+            return { llm_output = 'no plans yet — dispatch with plan="name" to group tasks' }
+          end
+        end
+        local lines = {}
+        for _, n in ipairs(names) do lines[#lines + 1] = plan_status_line(n) end
+        return { llm_output = table.concat(lines, "\n") }
+      end
+
+      if action == "list" then
+        return { llm_output = table.concat(fleet_list(), "\n") }
+      end
+
+      return {
+        llm_output = "error: unknown action: " .. tostring(input.action)
+          .. " (list, dispatch, status)",
+        is_error = true,
+      }
+    end,
+  })
+
+  maki.api.register_prompt_hint({
+    slot = "tool_usage",
+    content = [[## Fleet (maki-master)
+
+You orchestrate other maki sessions; the user gives orders to you.
+- Decompose orders into small tasks and dispatch them with maki_fleet action="dispatch" (goal/steps/avoid/report). Puppets run weaker models: numbered concrete steps beat prose, and REPORT defines done.
+- Route by capability (maki_fleet action="list"): strong = open-ended reasoning; medium = capable but less precise than you, review its output before accepting it; light = mechanical only (greps, renames, formats, log triage), verify everything it reports.
+- Group related dispatches under plan="campaign-name" and follow progress with maki_fleet action="status".
+- Never silently take a puppet's task back while it is working. On failed or STALE: resend once with a clearer brief, then tell the user.
+- When all of a plan's tasks are terminal, synthesise the results into one answer for the user.]],
+  })
+end
 
 -- ─── start ────────────────────────────────────────────────────────────────
 
