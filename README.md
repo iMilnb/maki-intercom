@@ -27,11 +27,13 @@ is two minutes; the GIF above is cut from it.
 
 ## Install
 
+The fork's `master` branch is the mainline: everything documented on this page — task state, the peer registry, title routing, fleet mode — lives on this repository, not on the upstream one.
+
 Either add the package to `~/.config/maki/init.lua`:
 
 ```lua
 maki.pack.add({
-  "https://github.com/mounta11n/maki-intercom",
+  "https://github.com/iMilnb/maki-intercom",
 })
 ```
 
