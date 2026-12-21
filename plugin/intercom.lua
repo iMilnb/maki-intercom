@@ -530,20 +530,23 @@ local function peer_path(id)
   return SOCKET_DIR .. "/" .. PEERS_DIR_NAME .. "/" .. id .. ".json"
 end
 
+-- maki.fs.mkdir/atomic_write return `true` on success and nil + message on
+-- failure: check the success flag, never the first value as an error (a
+-- truthy `true` once crashed every announce here by concatenating it).
 local function announce()
-  local merr = maki.fs.mkdir(SOCKET_DIR .. "/" .. PEERS_DIR_NAME, { parents = true })
-  if merr then
-    maki.log.warn("intercom: cannot create peers dir: " .. merr)
+  local ok, merr = maki.fs.mkdir(SOCKET_DIR .. "/" .. PEERS_DIR_NAME, { parents = true })
+  if not ok then
+    maki.log.warn("intercom: cannot create peers dir: " .. tostring(merr))
     return
   end
   local data, derr = maki.json.encode(own_snapshot())
   if not data then
-    maki.log.warn("intercom: cannot encode announcement: " .. (derr or "?"))
+    maki.log.warn("intercom: cannot encode announcement: " .. tostring(derr or "?"))
     return
   end
-  local werr = maki.fs.atomic_write(peer_path(session_id), data)
-  if werr then
-    maki.log.warn("intercom: cannot write announcement: " .. werr)
+  local wok, werr = maki.fs.atomic_write(peer_path(session_id), data)
+  if not wok then
+    maki.log.warn("intercom: cannot write announcement: " .. tostring(werr))
   end
 end
 
@@ -552,7 +555,7 @@ end
 -- back {name, type} pairs instead of bare names; accept both shapes.
 local function all_peers()
   local dir = SOCKET_DIR .. "/" .. PEERS_DIR_NAME
-  local files = maki.fs.dir(dir, { pattern = "*.json" })
+  local files = maki.fs.dir(dir)
   local peers, now = {}, os.time()
   if files then
     for _, entry in ipairs(files) do
@@ -638,7 +641,7 @@ end
 -- (or frozen ones), listed so mixed fleets stay visible.
 local function socket_names()
   local names = {}
-  local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
+  local files = maki.fs.dir(SOCKET_DIR)
   if files then
     for _, entry in ipairs(files) do
       local f = type(entry) == "table" and entry[1] or entry
@@ -804,7 +807,10 @@ local function start_listener()
 
   -- A failed announcement must not take the listener down: peers just do
   -- not see this session under its name until the heartbeat succeeds.
-  announce()
+  local aok, aerr = pcall(announce)
+  if not aok then
+    maki.log.warn("intercom: announcement failed: " .. tostring(aerr))
+  end
 
   maki.log.info("intercom: listening on " .. path .. " as '" .. session_name
     .. "' (name from " .. SESSION_NAME_SOURCE .. ", id " .. session_id
@@ -927,7 +933,7 @@ Keep progress notes short — the user watches both panes visually.]],
     local fresh, fresh_src = current_name()
     if fresh ~= session_name then
       session_name, SESSION_NAME_SOURCE = fresh, fresh_src
-      announce()
+      pcall(announce)
     end
     local peer, rerr = resolve_peer(input.to)
     if not peer then
@@ -1506,7 +1512,7 @@ local aok, aerr = pcall(maki.api.create_autocmd, { "SessionTitleChanged", "Sessi
       session_name, SESSION_NAME_SOURCE = fresh, fresh_src
       maki.log.info("intercom: now '" .. session_name .. "'")
     end
-    announce()
+    pcall(announce)
   end,
 })
 if not aok then

@@ -53,6 +53,8 @@ local function decode(s)
   return t
 end
 
+local MKDIR_FAIL = false
+
 maki = {
   uv = {
     os_getenv = function(name)
@@ -66,8 +68,11 @@ maki = {
     cwd = function() return "/work/proj" end,
   },
   fs = {
-    atomic_write = function(path, content) WRITE_PATH, WRITE_CONTENT = path, content; return nil end,
-    mkdir = function() return nil end,
+    atomic_write = function(path, content) WRITE_PATH, WRITE_CONTENT = path, content; return true end,
+    mkdir = function()
+      if MKDIR_FAIL then return nil, "permission denied" end
+      return true
+    end,
     dir = function(dir)
       local out = {}
       for path in pairs(FILES or {}) do
@@ -156,6 +161,17 @@ local written = decode(WRITE_CONTENT)
 check(written and written.tier == "light" and written.caps == "grep,log" and written.role == "grunt",
   "announcement carries role, tier and caps")
 TIER, CAPS, ROLE = nil, nil, nil
+
+-- Regression: maki.fs.mkdir/atomic_write return `true` on success — announce
+-- must not mistake that for an error (concatenating the `true` once killed
+-- every announce, stopping the heartbeat and taking the listener down), and
+-- must still skip cleanly when one really fails.
+WRITE_PATH, MKDIR_FAIL = nil, true
+announce()
+check(WRITE_PATH == nil, "announce skips cleanly when mkdir fails")
+MKDIR_FAIL = false
+announce()
+check(WRITE_PATH == "/shared/intercom/peers/own-id.json", "announce writes on success (true)")
 
 -- all_peers: fresh flag by TTL, malformed skipped, both dir entry shapes.
 local dir = SOCKET_DIR .. "/peers"

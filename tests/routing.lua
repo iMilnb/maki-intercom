@@ -71,8 +71,8 @@ maki = {
       return out
     end,
     read = function(path) return FILES[path] end,
-    atomic_write = function(path, content) WRITE_PATH = path; FILES[path] = content; return nil end,
-    mkdir = function() return nil end,
+    atomic_write = function(path, content) WRITE_PATH = path; FILES[path] = content; return true end,
+    mkdir = function() return true end,
     rm = function() return nil end,
     metadata = function() return nil end,
   },
