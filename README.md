@@ -1,6 +1,6 @@
-# maki-intercom
+# maki-peons
 
-Agent-to-agent messaging between [maki](https://github.com/tontinton/maki) sessions on the same machine.
+Agent-to-agent messaging and fleet orchestration between [maki](https://github.com/tontinton/maki) sessions on the same machine. A fork of [maki-intercom](https://github.com/mounta11n/maki-intercom), maintained independently because upstream does not engage with patches — everything documented on this page lives on this repository's `master`.
 
 Every maki session binds a Unix socket named after its session id and announces itself in a shared peer registry: id, current title — what `/rename` sets — project, model, role. Peers are addressed by title or by id, and a heartbeat marks dead sessions out of the list. The plugin adds an `intercom` tool, a `/intercom` status command and a prompt hint that teaches agents how to handle incoming messages. Tasks carry an explicit state and large payloads travel as file references. One session can opt into a master mode that decomposes orders and dispatches them to a fleet of puppet sessions. Messages arrive as framed boxes, so the agent — and you — can tell them apart from typed input:
 
@@ -13,7 +13,7 @@ Every maki session binds a Unix socket named after its session id and announces 
 
 ## Demo
 
-[![maki-intercom demo](demo.gif)](https://asciinema.org/a/1275031)
+[![maki-peons demo](demo.gif)](https://asciinema.org/a/1275031)
 
 Two `maki-fork` sessions in separate directories take a task each — a read-only audit over ssh and
 a web research question — and report back with `type=status` and `type=reply`. Every message shows
@@ -33,7 +33,7 @@ Either add the package to `~/.config/maki/init.lua`:
 
 ```lua
 maki.pack.add({
-  "https://github.com/iMilnb/maki-intercom",
+  "https://github.com/iMilnb/maki-peons",
 })
 ```
 
@@ -66,7 +66,7 @@ session_write = true
 
 Keep the `min_maki_version` line. A local install does not inherit the manifest's floor, so without it an maki older than 0.7.4 still loads the file and then dies inside the background listener — the Unix socket API is missing — with nothing better than `plugin global/init.lua: spawned task failed`. With the floor set, maki skips the file and warns at startup instead.
 
-Restart maki, or run `/reload`, and approve the permissions it asks for. A symlink works too (`ln -s .../maki-intercom/plugin/intercom.lua ~/.config/maki/lua/intercom.lua`), which keeps a `git pull` live.
+Restart maki, or run `/reload`, and approve the permissions it asks for. A symlink works too (`ln -s .../maki-peons/plugin/intercom.lua ~/.config/maki/lua/intercom.lua`), which keeps a `git pull` live.
 
 ## Usage
 
@@ -314,7 +314,7 @@ The protocol has no authentication or encryption. It is a local IPC convenience,
 
 ## Related
 
-- [maki-peer](https://github.com/lu-zero/maki-peer) — local peer discovery and observation messaging across Maki, OpenCode, Grok, Vibe and Claude Code. Reach for it when you need one spool across harnesses, broadcast or spawning peers. maki-intercom stays maki-native and focuses on addressed, framed conversations.
+- [maki-peer](https://github.com/lu-zero/maki-peer) — local peer discovery and observation messaging across Maki, OpenCode, Grok, Vibe and Claude Code. Reach for it when you need one spool across harnesses, broadcast or spawning peers. maki-peons stays maki-native and focuses on addressed, framed conversations.
 
 ## Development
 
@@ -350,13 +350,16 @@ tests/master.lua      standalone master mode test
 
 ## Credits
 
-The implementation was written mostly by **DeepSeek Flash** (`deepseek/deepseek-flash`)
-running inside maki. Yazan Agha-Schrader had the idea — inspired by Pi's intercom —
-and reviewed and tested the result.
+maki-peons is a fork of [maki-intercom](https://github.com/mounta11n/maki-intercom),
+written mostly by **DeepSeek Flash** (`deepseek/deepseek-flash`) running inside maki.
+Yazan Agha-Schrader had the idea — inspired by Pi's intercom — and reviewed and tested
+the upstream result.
 
 Session-id sockets, title-based addressing and the heartbeat peer registry come
 from **@lbartoletti**'s [PR #3](https://github.com/mounta11n/maki-intercom/pull/3),
-adapted onto this fork's task-state and fleet stack.
+adapted onto this fork's task-state and fleet stack; the fork's own layers — task
+state, the peer registry, fleet mode with broadcasts — were built by maki agents
+coordinated by **@iMilnb**.
 
 ## License
 
