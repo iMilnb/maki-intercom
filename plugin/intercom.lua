@@ -48,6 +48,7 @@ local MAX_BROADCAST_LEN = 400  -- one-line announcement cap
 local MAX_BROADCAST_PEERS = 16 -- fan-out fuse against a looping master
 local PEER_TTL_SECONDS = 30  -- an announcement older than this is stale
 local HEARTBEAT_SECONDS = 10 -- announcement refresh cadence
+local PEER_GONE_SECONDS = 3 * 3600 -- dead past this, its peer file is deleted
 local DEFAULT_SESSION_TITLE = "New session"
 
 -- Sent tasks: task_id → { to, to_id, sent_at, state, content_preview, plan }
@@ -513,17 +514,33 @@ local function announce_tier()
   return TIERS[tier] and tier or ""
 end
 
+local function peer_path(id)
+  return SOCKET_DIR .. "/" .. PEERS_DIR_NAME .. "/" .. id .. ".json"
+end
+
 -- At plugin load no session may be focused yet, so the id can still be the
--- cwd label. Resolve the real id before binding: the socket name, the
--- announcement file and the sender label must all use it, or a rename is
--- ignored and the snapshot reads empty.
+-- cwd label. Worse, a process that resumed an old conversation learns a
+-- fresh startup id first and only later focuses the resumed session, so
+-- the id captured at load silently becomes a ghost: its snapshot reads
+-- empty (model and title drop out unnoticed) and SessionTitleChanged stops
+-- matching. Follow session.current() on every heartbeat, not just while
+-- the label is `cwd-`: adopt a changed id, re-read the name from the real
+-- snapshot, and delete the superseded peer file so the ghost does not
+-- linger as a duplicate routable entry. Returns false only while still
+-- unresolved, which keeps the pre-bind retry loop honest.
 local function ensure_session_id()
-  if session_id:sub(1, 4) ~= "cwd-" then return true end
   local ok, sid = pcall(maki.session.current)
-  if not ok or not sid then return false end
-  session_id = tostring(sid)
+  if not ok or not sid then return session_id:sub(1, 4) ~= "cwd-" end
+  local fresh = tostring(sid)
+  if fresh == session_id then return true end
+  local previous = session_id
+  session_id = fresh
   local rok, snap = pcall(maki.session.read, { session = session_id })
   session_name = current_name(rok and type(snap) == "table" and snap or nil)
+  if previous:sub(1, 4) ~= "cwd-" then
+    maki.fs.rm(peer_path(previous), { force = true })
+    maki.log.info("intercom: session id changed, now " .. session_id)
+  end
   return true
 end
 
@@ -553,10 +570,6 @@ local function own_snapshot()
   }
 end
 
-local function peer_path(id)
-  return SOCKET_DIR .. "/" .. PEERS_DIR_NAME .. "/" .. id .. ".json"
-end
-
 -- maki.fs.mkdir/atomic_write return `true` on success and nil + message on
 -- failure: check the success flag, never the first value as an error (a
 -- truthy `true` once crashed every announce here by concatenating it).
@@ -574,6 +587,30 @@ local function announce()
   local wok, werr = maki.fs.atomic_write(peer_path(session_id), data)
   if not wok then
     maki.log.warn("intercom: cannot write announcement: " .. tostring(werr))
+  end
+end
+
+-- A restart or resume orphans the old peer file within seconds. The fleet
+-- view still lists it as STALE — useful for a while, the peer may merely
+-- be slow. But a days-old junk file can never go fresh again; it is pure
+-- noise. Delete only past a window far wider than the TTL so container
+-- clock drift cannot touch a live peer's file, and only files that
+-- clearly announced themselves (well-formed JSON with a numeric ts).
+local function purge_dead_peers()
+  local dir = SOCKET_DIR .. "/" .. PEERS_DIR_NAME
+  local files = maki.fs.dir(dir)
+  if not files then return end
+  local now = os.time()
+  for _, entry in ipairs(files) do
+    local f = type(entry) == "table" and entry[1] or entry
+    local id = type(f) == "string" and f:match("(.*)%.json") or nil
+    if id and valid_peer_name(id) then
+      local text = maki.fs.read(dir .. "/" .. f)
+      local p = text and maki.json.decode(text)
+      if type(p) == "table" and type(p.ts) == "number" and now - p.ts > PEER_GONE_SECONDS then
+        maki.fs.rm(dir .. "/" .. f, { force = true })
+      end
+    end
   end
 end
 
@@ -1637,9 +1674,9 @@ end
 maki.async.spawn(function()
   while true do
     local ok, err = pcall(function()
-      -- The listener may have bound before any session existed; keep
-      -- trying to adopt the real id so the announcement stops carrying
-      -- the cwd label.
+      -- The listener may have bound before any session existed, or before
+      -- a resumed conversation was focused; keep tracking the real id so
+      -- the announcement carries it, not the cwd label or a startup ghost.
       if ensure_session_id() then
         local fresh = current_name()
         if fresh ~= session_name then
@@ -1647,6 +1684,7 @@ maki.async.spawn(function()
         end
       end
       announce()
+      purge_dead_peers()
     end)
     if not ok then
       maki.log.warn("intercom: heartbeat failed: " .. tostring(err))

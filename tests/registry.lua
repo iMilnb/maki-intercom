@@ -13,6 +13,7 @@ local code = src:sub(start, stop - 1)
 SOCKET_DIR = "/shared/intercom"
 PEERS_DIR_NAME = "peers"
 PEER_TTL_SECONDS = 30
+PEER_GONE_SECONDS = 3 * 3600
 MAX_ROLE_LEN = 80
 MAX_CAPS_LEN = 120
 MAX_MODEL_LEN = 40
@@ -63,6 +64,7 @@ local function decode(s)
   return t
 end
 
+local RM_PATHS = {}
 local MKDIR_FAIL = false
 
 maki = {
@@ -97,6 +99,7 @@ maki = {
       return out
     end,
     read = function(path) return (FILES or {})[path] end,
+    rm = function(path) RM_PATHS[#RM_PATHS + 1] = path; return true end,
     basename = function(p) return p:match("([^/]+)$") end,
   },
   session = {
@@ -104,7 +107,7 @@ maki = {
     current = function() return SID end,
   },
   json = { encode = encode, decode = decode },
-  log = { warn = function() warns = warns + 1 end },
+  log = { warn = function() warns = warns + 1 end, info = function() end },
 }
 
 function cwd_basename() return "proj" end
@@ -127,10 +130,10 @@ _G.socket_path = socket_path
 session_id, session_name, bound_socket = "own-id", "own", nil
 
 local peer_role, peer_tier, peer_caps, peer_model, own_snapshot, announce,
-      all_peers, list_peers, resolve_peer, ensure_session_id =
+      all_peers, list_peers, resolve_peer, ensure_session_id, purge_dead_peers =
   assert(load(code .. [[
 return peer_role, peer_tier, peer_caps, peer_model, own_snapshot, announce,
-       all_peers, list_peers, resolve_peer, ensure_session_id]], "registry"))()
+       all_peers, list_peers, resolve_peer, ensure_session_id, purge_dead_peers]], "registry"))()
 
 local failed = 0
 local function check(ok, desc)
@@ -227,11 +230,42 @@ SNAP = { title = "maki-worker", model = "x" }
 local ok = ensure_session_id()
 check(ok and session_id == "s-real-1" and session_name == "maki-worker",
   "the real session id and title are adopted on bind")
-check(ensure_session_id() == true and session_id == "s-real-1", "adoption is one-shot")
+check(ensure_session_id() == true and session_id == "s-real-1", "stable id: no-op")
 SID = nil
 session_id = "cwd-proj"
 check(ensure_session_id() == false and session_id == "cwd-proj",
   "still headless: the cwd label is kept and bind may retry")
+
+-- A process that resumed an old conversation learns the fresh startup id
+-- first; the session actually focused is the resumed one. The heartbeat
+-- must follow the drift and drop the now-ghost peer file, or the fleet
+-- keeps a duplicate routable entry reading an empty snapshot (model "").
+session_id, session_name = "s-boot", "booty"
+SID = "s-resumed"
+SNAP = { title = "resumed-worker", model = "m2" }
+RM_PATHS = {}
+check(ensure_session_id() and session_id == "s-resumed" and session_name == "resumed-worker",
+  "session id drift after resume is adopted")
+check(RM_PATHS[1] == "/shared/intercom/peers/s-boot.json", "ghost peer file removed on adoption")
+RM_PATHS = {}
+SID = "s-resumed"
+check(ensure_session_id() and #RM_PATHS == 0, "no change: no removal, no churn")
+local drifted = own_snapshot()
+check(drifted.id == "s-resumed" and drifted.model == "m2", "snapshot reads follow the adopted id")
+
+-- purge_dead_peers: days-old junk goes, a recent death stays listed as
+-- STALE, and anything unreadable is left alone rather than guessed at.
+session_id = "cwd-proj"
+FILES = {
+  [dir .. "/old.json"] = encode({ id = "old", name = "gone", ts = NOW - 4 * 3600 }),
+  [dir .. "/recent.json"] = encode({ id = "recent", name = "died", ts = NOW - 120 }),
+  [dir .. "/broken.json"] = "not an announcement",
+}
+RM_PATHS = {}
+purge_dead_peers()
+check(#RM_PATHS == 1 and RM_PATHS[1] == dir .. "/old.json",
+  "purge deletes only long-dead announcements")
+FILES = nil
 
 if failed > 0 then
   print(failed .. " cases failed")
