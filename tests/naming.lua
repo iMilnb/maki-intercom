@@ -12,14 +12,15 @@ local start = assert(src:find("local SOCKET_DIR_NAME", 1, true), "constants mark
 local stop = assert(src:find("-- Returns the directory", start, true), "socket_dir end marker missing")
 local code = src:sub(start, stop - 1)
 
-local NAME, SNAP, SID, CWD, BASENAME, DENY_ENV
+local NAME, NAME_LEGACY, SNAP, SID, CWD, BASENAME, DENY_ENV
 local warns = {}
 
 maki = {
   uv = {
     os_getenv = function(name)
       if DENY_ENV then error("permission denied: 'env' not granted for this plugin") end
-      if name == "MAKI_INTERCOM_NAME" then return NAME end
+      if name == "MAKI_PEONS_NAME" then return NAME end
+      if name == "MAKI_INTERCOM_NAME" then return NAME_LEGACY end
       return nil
     end,
     cwd = function() return CWD end,
@@ -57,9 +58,15 @@ CWD, BASENAME, DENY_ENV = "/work", "work", false
 -- Pin beats title beats cwd; the labels say which rule produced the name.
 NAME, SNAP, SID = "orchestrator", { title = "maki-chief" }, "s-1"
 local name, source = current_name()
-check(name == "orchestrator" and source == "$MAKI_INTERCOM_NAME", "pin wins over title")
+check(name == "orchestrator" and source == "$MAKI_PEONS_NAME", "pin wins over title")
 NAME = "  worker-2  "
 check((current_name()) == "worker-2", "pin is trimmed")
+NAME, NAME_LEGACY, warns = nil, "legacy-pin", {}
+name, source = current_name()
+check(name == "legacy-pin" and source == "$MAKI_PEONS_NAME",
+  "legacy MAKI_INTERCOM_NAME still pins")
+check(#warns == 1 and warns[1]:find("deprecated", 1, true), "legacy name warns once")
+NAME_LEGACY = nil
 NAME, warns = "a/b", {}
 name, source = current_name()
 check(name == "maki-chief" and source == "title" and #warns == 1,

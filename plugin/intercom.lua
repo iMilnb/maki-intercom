@@ -2,15 +2,15 @@
 -- Every session binds <socket-dir>/s-<session-id>.sock and announces itself
 -- as peers/<id>.json — a heartbeat refreshed every 10 seconds; readers
 -- treat anything older than 30 as dead. Peers address it by title (pinned
--- with MAKI_INTERCOM_NAME, else the live /rename title, else the working
+-- with MAKI_PEONS_NAME, else the live /rename title, else the working
 -- directory basename) or by session id; a legacy <name>.sock alias keeps
--- pre-registry senders working. MAKI_INTERCOM_DIR moves the directory;
+-- pre-registry senders working. MAKI_PEONS_DIR moves the directory;
 -- defaults are ~/.local/state/maki/intercom and /tmp/maki-intercom without
 -- a home directory. Incoming messages are injected as framed boxes so the
 -- agent and the user can tell them apart from typed input. Tasks are tracked
 -- through explicit states (working, input_required, completed, failed,
 -- cancelled); the announcement lets /intercom show who is on the wire, what
--- they own (MAKI_INTERCOM_ROLE tags it) and which model they run.
+-- they own (MAKI_PEONS_ROLE tags it) and which model they run.
 --
 -- Under the home directory the socket path is user-private: other local users
 -- can neither create the directory nor connect to the sockets inside it. The
@@ -18,12 +18,18 @@
 -- hold there.
 
 local SOCKET_DIR_NAME = "intercom"
-local SOCKET_DIR_ENV = "MAKI_INTERCOM_DIR"
-local NAME_ENV = "MAKI_INTERCOM_NAME"
-local ROLE_ENV = "MAKI_INTERCOM_ROLE"
-local TIER_ENV = "MAKI_INTERCOM_TIER"
-local CAPS_ENV = "MAKI_INTERCOM_CAPS"
-local MODEL_ENV = "MAKI_INTERCOM_MODEL"
+local SOCKET_DIR_ENV = "MAKI_PEONS_DIR"
+local SOCKET_DIR_ENV_LEGACY = "MAKI_INTERCOM_DIR"
+local NAME_ENV = "MAKI_PEONS_NAME"
+local NAME_ENV_LEGACY = "MAKI_INTERCOM_NAME"
+local ROLE_ENV = "MAKI_PEONS_ROLE"
+local ROLE_ENV_LEGACY = "MAKI_INTERCOM_ROLE"
+local TIER_ENV = "MAKI_PEONS_TIER"
+local TIER_ENV_LEGACY = "MAKI_INTERCOM_TIER"
+local CAPS_ENV = "MAKI_PEONS_CAPS"
+local CAPS_ENV_LEGACY = "MAKI_INTERCOM_CAPS"
+local MODEL_ENV = "MAKI_PEONS_MODEL"
+local MODEL_ENV_LEGACY = "MAKI_INTERCOM_MODEL"
 local MASTER_ENV = "MAKI_MASTER"
 local PEERS_DIR_NAME = "peers"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
@@ -54,6 +60,25 @@ local counter = 0
 
 -- ─── helpers ──────────────────────────────────────────────────────────────
 
+local warned_legacy = {}
+local function env_get(primary, legacy)
+  -- The variables were renamed with the repository: MAKI_PEONS_* is
+  -- canonical, MAKI_INTERCOM_* is still honoured so containers built before
+  -- the rename keep working — warned once per variable so the operator
+  -- knows to move over. pcall-style: succeeded, value.
+  local ok, val = pcall(maki.uv.os_getenv, primary)
+  if not ok then return false, nil end
+  if val ~= nil then return true, val end
+  if legacy == nil then return true, nil end
+  local lok, lval = pcall(maki.uv.os_getenv, legacy)
+  if not lok then return false, nil end
+  if lval ~= nil and not warned_legacy[legacy] then
+    warned_legacy[legacy] = true
+    maki.log.warn("intercom: " .. legacy .. " is deprecated, rename it to " .. primary)
+  end
+  return true, lval
+end
+
 local function short_id()
   counter = counter + 1
   local sec, usec = maki.uv.gettimeofday()
@@ -77,14 +102,14 @@ local function valid_peer_name(name)
   return true
 end
 
--- The display name follows the session. MAKI_INTERCOM_NAME pins it (two
+-- The display name follows the session. MAKI_PEONS_NAME pins it (two
 -- containers sharing a basename, or a fleet wanting names stable across
 -- renames); else it is the session title — what /rename sets or maki's
 -- auto-generated title — when that differs from maki's default; else the
 -- cwd basename, as before. session.read is guarded: builds without it just
 -- skip the title step. Returns the name and a short label for its source.
 local function current_name(snap)
-  local ok, override = pcall(maki.uv.os_getenv, NAME_ENV)
+  local ok, override = env_get(NAME_ENV, NAME_ENV_LEGACY)
   if ok and override ~= nil then
     local pinned = tostring(override):match("^%s*(.-)%s*$")
     if valid_peer_name(pinned) then return pinned, "$" .. NAME_ENV end
@@ -119,7 +144,7 @@ end
 local function socket_dir()
   -- pcall: os_getenv raises when the plugin was not granted `env`. An unset
   -- override must not be fatal, the default path is a fine fallback.
-  local ok, override = pcall(maki.uv.os_getenv, SOCKET_DIR_ENV)
+  local ok, override = env_get(SOCKET_DIR_ENV, SOCKET_DIR_ENV_LEGACY)
   if ok and type(override) == "string" and override ~= "" then
     -- abspath expands ~/ and makes a relative value absolute against cwd.
     return maki.fs.abspath(override), "$" .. SOCKET_DIR_ENV
@@ -428,7 +453,7 @@ end
 -- comes from upstream PR #3 by @lbartoletti, merged with the card fields.
 
 local function peer_role()
-  local ok, override = pcall(maki.uv.os_getenv, ROLE_ENV)
+  local ok, override = env_get(ROLE_ENV, ROLE_ENV_LEGACY)
   if not ok or override == nil then return "" end
   local role = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
   if #role > MAX_ROLE_LEN then role = role:sub(1, MAX_ROLE_LEN) end
@@ -445,7 +470,7 @@ end
 local TIERS = { strong = true, medium = true, light = true }
 
 local function peer_tier()
-  local ok, override = pcall(maki.uv.os_getenv, TIER_ENV)
+  local ok, override = env_get(TIER_ENV, TIER_ENV_LEGACY)
   if not ok or override == nil then return "" end
   local tier = tostring(override):match("^%s*(.-)%s*$"):lower()
   if tier == "" then return "" end
@@ -456,18 +481,18 @@ local function peer_tier()
 end
 
 local function peer_caps()
-  local ok, override = pcall(maki.uv.os_getenv, CAPS_ENV)
+  local ok, override = env_get(CAPS_ENV, CAPS_ENV_LEGACY)
   if not ok or override == nil then return "" end
   local caps = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
   if #caps > MAX_CAPS_LEN then caps = caps:sub(1, MAX_CAPS_LEN) end
   return caps
 end
 
--- MAKI_INTERCOM_MODEL overrides the announced model; without it the session
+-- MAKI_PEONS_MODEL overrides the announced model; without it the session
 -- snapshot's own model is announced. Free-form ("Qwen3-Coder-UD-IQ4_XS"),
 -- so a master sees the actual model next to the tier instead of guessing.
 local function peer_model()
-  local ok, override = pcall(maki.uv.os_getenv, MODEL_ENV)
+  local ok, override = env_get(MODEL_ENV, MODEL_ENV_LEGACY)
   if not ok or override == nil then return "" end
   local model = tostring(override):match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
   if #model > MAX_MODEL_LEN then model = model:sub(1, MAX_MODEL_LEN) end
@@ -482,7 +507,7 @@ local PEER_TIER = peer_tier()
 -- Tier for the announcement: cheap re-read each time, no warning here —
 -- peer_tier() already reported a bad value once at load.
 local function announce_tier()
-  local ok, override = pcall(maki.uv.os_getenv, TIER_ENV)
+  local ok, override = env_get(TIER_ENV, TIER_ENV_LEGACY)
   if not ok or override == nil then return "" end
   local tier = tostring(override):match("^%s*(.-)%s*$"):lower()
   return TIERS[tier] and tier or ""
@@ -859,7 +884,7 @@ maki.api.register_tool({
   description = [[Send a message to another maki agent session via Unix socket.
 
 Use this to coordinate with a worker or orchestrator in another project.
-The target is the other session's current display name: the name pinned with MAKI_INTERCOM_NAME, its title (what /rename sets, or the auto-generated title), else its working-directory basename.
+The target is the other session's current display name: the name pinned with MAKI_PEONS_NAME, its title (what /rename sets, or the auto-generated title), else its working-directory basename.
 Only the current name resolves: after a rename the old name stops working, but a session id (shown as "(from <id>)" in a received box header) always works.
 If a name matches several live sessions the tool errors and lists the candidates (model, cwd, dates, id): ask the user which one with the question tool, then resend with to set to that id.
 
@@ -885,7 +910,7 @@ Keep progress notes short — the user watches both panes visually.]],
     properties = {
       to = {
         type = "string",
-        description = "Target: the peer's current display name (pinned MAKI_INTERCOM_NAME, session title, or cwd basename), its session id, or a full path (reduced to its basename).",
+        description = "Target: the peer's current display name (pinned MAKI_PEONS_NAME, session title, or cwd basename), its session id, or a full path (reduced to its basename).",
         required = true,
       },
       content = {
@@ -1156,8 +1181,8 @@ Handle them as agent-to-agent communication:
 -- maki-master: one session (MAKI_MASTER=1) takes orders from the user,
 -- decomposes them into small briefs and dispatches them to puppet sessions,
 -- which are plain intercom peers needing no changes. Puppets describe what
--- they are with MAKI_INTERCOM_TIER (strong|medium|light), MAKI_INTERCOM_MODEL
--- and MAKI_INTERCOM_CAPS; the master reads the cards and routes by that.
+-- they are with MAKI_PEONS_TIER (strong|medium|light), MAKI_PEONS_MODEL
+-- and MAKI_PEONS_CAPS; the master reads the cards and routes by that.
 
 local function master_mode()
   local ok, override = pcall(maki.uv.os_getenv, MASTER_ENV)

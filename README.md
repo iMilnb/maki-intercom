@@ -81,7 +81,7 @@ The `intercom` tool takes four fields:
 | `state`     | string | Task state on a `reply`/`status` (see [Task state](#task-state))   |
 | `artifacts` | array  | Up to 8 `{path, note}` files instead of pasted content             |
 
-The target is another session's **title**: what `/rename` sets, or the title maki gave the session, falling back to its working-directory basename while the title is still the default. A session **id** always works too, even after a rename — `/intercom` prints yours and received boxes show the sender's id. `MAKI_INTERCOM_NAME` pins a session to a fixed title that `/rename` cannot move. Titles are not unique: a target matching several live sessions is refused with the candidate list (model, cwd, dates, id) — ask the user which one, then resend to its id. A name with no live announcement still probes the legacy `<name>.sock`, so peers running the pre-registry plugin stay reachable. The target itself is validated first: empty, `.`/`..`, or anything containing separators is refused before any connect is attempted.
+The target is another session's **title**: what `/rename` sets, or the title maki gave the session, falling back to its working-directory basename while the title is still the default. A session **id** always works too, even after a rename — `/intercom` prints yours and received boxes show the sender's id. `MAKI_PEONS_NAME` pins a session to a fixed title that `/rename` cannot move. Titles are not unique: a target matching several live sessions is refused with the candidate list (model, cwd, dates, id) — ask the user which one, then resend to its id. A name with no live announcement still probes the legacy `<name>.sock`, so peers running the pre-registry plugin stay reachable. The target itself is validated first: empty, `.`/`..`, or anything containing separators is refused before any connect is attempted.
 
 Message types:
 
@@ -131,17 +131,17 @@ Before this, a task with no reply was indistinguishable from a task being worked
 
 ### The peer registry
 
-Once more than two sessions share a socket directory, "who is on the wire" stops being obvious. Each session writes `peers/<id>.json` beside its socket: id, name, cwd, project, socket path, model, the one-line role from `MAKI_INTERCOM_ROLE`, and the capability metadata `MAKI_INTERCOM_TIER` (`strong`, `medium` or `light`) and `MAKI_INTERCOM_CAPS` used for fleet routing — then refreshes the file every 10 seconds. Readers treat an announcement older than 30 seconds as a dead session, so a crash self-expires from `/intercom` instead of needing a shutdown hook.
+Once more than two sessions share a socket directory, "who is on the wire" stops being obvious. Each session writes `peers/<id>.json` beside its socket: id, name, cwd, project, socket path, model, the one-line role from `MAKI_PEONS_ROLE`, and the capability metadata `MAKI_PEONS_TIER` (`strong`, `medium` or `light`) and `MAKI_PEONS_CAPS` used for fleet routing — then refreshes the file every 10 seconds. Readers treat an announcement older than 30 seconds as a dead session, so a crash self-expires from `/intercom` instead of needing a shutdown hook.
 
-The announced model comes from the session itself, so switching models needs neither `/reload` nor env; `MAKI_INTERCOM_MODEL` exists only to announce something else on purpose. A `/rename` re-announces under the new title as soon as the event arrives.
+The announced model comes from the session itself, so switching models needs neither `/reload` nor env; `MAKI_PEONS_MODEL` exists only to announce something else on purpose. A `/rename` re-announces under the new title as soon as the event arrives.
 
 ```sh
-MAKI_INTERCOM_ROLE="kernel/sched; runs the qemu nightly" maki
+MAKI_PEONS_ROLE="kernel/sched; runs the qemu nightly" maki
 
 # same, as a puppet of a stronger master
-MAKI_INTERCOM_ROLE="kernel/sched; runs the qemu nightly" \
-MAKI_INTERCOM_TIER=medium \
-MAKI_INTERCOM_CAPS="build,qemu,dmesg" maki
+MAKI_PEONS_ROLE="kernel/sched; runs the qemu nightly" \
+MAKI_PEONS_TIER=medium \
+MAKI_PEONS_CAPS="build,qemu,dmesg" maki
 ```
 
 `/intercom` lists every announcement — name, id, tier, model, role — and marks ones whose heartbeat stopped `(heartbeat lost)`. Role, tier and caps are read from the environment at announce time, so they cannot drift, but neither can they change during a session.
@@ -169,18 +169,18 @@ One session can take the master role: it receives orders from the user, decompos
 
 ```sh
 # master: the strongest model, the one the user talks to
-MAKI_MASTER=1 MAKI_INTERCOM_NAME=master MAKI_INTERCOM_TIER=strong maki
+MAKI_MASTER=1 MAKI_PEONS_NAME=master MAKI_PEONS_TIER=strong maki
 
 # puppet: capable, but less precise than the master
-MAKI_INTERCOM_NAME=iq4 MAKI_INTERCOM_TIER=medium \
-MAKI_INTERCOM_CAPS="build,bisect,qemu" maki
+MAKI_PEONS_NAME=iq4 MAKI_PEONS_TIER=medium \
+MAKI_PEONS_CAPS="build,bisect,qemu" maki
 
 # puppet: mechanical work only
-MAKI_INTERCOM_NAME=iq3 MAKI_INTERCOM_TIER=light \
-MAKI_INTERCOM_CAPS="grep,rename,log-triage" maki
+MAKI_PEONS_NAME=iq3 MAKI_PEONS_TIER=light \
+MAKI_PEONS_CAPS="grep,rename,log-triage" maki
 ```
 
-Each puppet announces the model its own session runs, so there is nothing to set for it; `MAKI_INTERCOM_NAME` pins the title so a `/rename` cannot move the address the master dispatches to.
+Each puppet announces the model its own session runs, so there is nothing to set for it; `MAKI_PEONS_NAME` pins the title so a `/rename` cannot move the address the master dispatches to.
 
 `MAKI_MASTER=1` registers the `maki_fleet` tool and a master-side prompt hint in that session only:
 
@@ -248,32 +248,34 @@ services:
     volumes:
       - intercom:/run/intercom
     environment: &env
-      MAKI_INTERCOM_DIR: /run/intercom
-      MAKI_INTERCOM_NAME: orchestrator
+      MAKI_PEONS_DIR: /run/intercom
+      MAKI_PEONS_NAME: orchestrator
   maki-b:
     <<: *maki
     environment:
       <<: *env
-      MAKI_INTERCOM_NAME: worker
+      MAKI_PEONS_NAME: worker
 ```
 
 Four things to get right:
 
-- **`MAKI_INTERCOM_DIR`** moves the socket folder. It is expanded with `maki.fs.abspath`, so `~/shared/intercom` works and a relative value resolves against the session's directory — pass an absolute path inside the mount. Reading it costs the `env` permission; without that grant the plugin loads and quietly uses the default path, so check the `(source)` suffix in the log line or in `/intercom` to see which rule won.
+- **`MAKI_PEONS_DIR`** moves the socket folder. It is expanded with `maki.fs.abspath`, so `~/shared/intercom` works and a relative value resolves against the session's directory — pass an absolute path inside the mount. Reading it costs the `env` permission; without that grant the plugin loads and quietly uses the default path, so check the `(source)` suffix in the log line or in `/intercom` to see which rule won.
 - **Same UID.** `bind()` creates the socket `0777 & ~umask`, so `connect()` fails for a different UID even though the file is visible. Run the containers with `--user $(id -u):$(id -g)`, or a shared group with a `0002` umask.
-- **Distinct names.** Sockets are per session (`s-<id>.sock`), so two containers starting in `/work` no longer collide at bind time. Titles still collide: sending to the shared `work` errors with the candidate list instead of reaching the wrong pane. Pin one with `MAKI_INTERCOM_NAME` — which is what the example above does; the value must be one non-empty path component, and anything else — empty, `..`, a separator — is warned about and ignored.
+- **Distinct names.** Sockets are per session (`s-<id>.sock`), so two containers starting in `/work` no longer collide at bind time. Titles still collide: sending to the shared `work` errors with the candidate list instead of reaching the wrong pane. Pin one with `MAKI_PEONS_NAME` — which is what the example above does; the value must be one non-empty path component, and anything else — empty, `..`, a separator — is warned about and ignored.
 - **Local filesystem only.** A bind mount, named volume or tmpfs on the host is fine; NFS is unreliable for sockets, and no shared filesystem crosses machines.
+
+The environment variables used to be named `MAKI_INTERCOM_*`. Those names still work — the plugin honours them and warns once per variable — so containers built before the rename keep talking while their compose files catch up.
 
 A container that exited leaves its socket files behind — there is no shutdown hook — but its announcement goes stale within 30 seconds and `/intercom` marks it `(heartbeat lost)`; delete the `.sock` by hand once the container is gone for good.
 
 ## How it works
 
-- Each session binds `<socket-dir>/s-<session-id>.sock` at plugin load, plus a legacy `<name>.sock` alias so senders using either generation reach it — `<name>` is `$MAKI_INTERCOM_NAME` when set, otherwise the basename of the working directory. The session id is maki's own id; plugin load can run before a session exists, so the listener waits briefly for one before binding. The directory is `$MAKI_INTERCOM_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won for both.
-- The session's *title* — `$MAKI_INTERCOM_NAME` pin, else the live title (`/rename`), else the cwd basename — is what peers address it by; it is re-derived before every send, so a rename is picked up without a reload.
+- Each session binds `<socket-dir>/s-<session-id>.sock` at plugin load, plus a legacy `<name>.sock` alias so senders using either generation reach it — `<name>` is `$MAKI_PEONS_NAME` when set, otherwise the basename of the working directory. The session id is maki's own id; plugin load can run before a session exists, so the listener waits briefly for one before binding. The directory is `$MAKI_PEONS_DIR` when set, otherwise `~/.local/state/maki/intercom`, and `/tmp/maki-intercom` when no home directory is available. `/intercom` and the startup log name the rule that won for both.
+- The session's *title* — `$MAKI_PEONS_NAME` pin, else the live title (`/rename`), else the cwd basename — is what peers address it by; it is re-derived before every send, so a rename is picked up without a reload.
 - A socket path longer than 100 bytes is warned about: `struct sockaddr_un` holds about 107 on Linux and 103 on macOS, which deep mount paths can exceed.
 - The protocol is one JSON object per line, capped at 1 MiB. The receiver accepts only objects. Outgoing messages carry `v: 2` and the optional `state`/`artifacts` fields; receivers ignore unknown fields, so any version of the plugin talks to any other.
 - After binding, a session announces itself as `<socket-dir>/peers/<id>.json` and rewrites the file every 10 seconds (see [The peer registry](#the-peer-registry)); readers treat anything older than 30 seconds as dead, so crashed sessions expire from listings without a cleanup hook. Announcing is best-effort: a failure is logged and the listener runs anyway — the message path never consults the registry, only name *resolution* does, and an unresolved name still probes the legacy socket.
-- `maki.session.read` supplies the title and the model to announce, and `SessionTitleChanged`/`SessionCwdChanged` autocmds re-announce the moment a rename lands; on a maki build without those APIs every call is guarded and the plugin degrades to the load-time name and an optional `MAKI_INTERCOM_MODEL` instead of failing to load.
+- `maki.session.read` supplies the title and the model to announce, and `SessionTitleChanged`/`SessionCwdChanged` autocmds re-announce the moment a rename lands; on a maki build without those APIs every call is guarded and the plugin degrades to the load-time name and an optional `MAKI_PEONS_MODEL` instead of failing to load.
 - An incoming message is rendered as a box and injected with `maki.session.prompt` into the focused session. While that session is busy, maki queues the prompt and delivers it when the turn reaches it; the queue survives a running tool call.
 - maki strips leading newlines from a user prompt and puts its `you>` label on the first line. The injected text therefore starts with a single space line, so the box begins on its own line and the top border stays aligned with the body.
 - If the prompt call fails, the plugin falls back to `maki.session.notify(..., { wake = true })` so the message is not lost.
@@ -286,7 +288,7 @@ A container that exited leaves its socket files behind — there is no shutdown 
 |-----------------|--------------------------------------------------------------|
 | `fs_read`       | Find the home directory, read peer announcements, probe artifact paths |
 | `fs_write`      | Create the folder, remove a stale socket file, write the announcement |
-| `env`           | Read `MAKI_INTERCOM_DIR`, `MAKI_INTERCOM_NAME`, `MAKI_INTERCOM_ROLE`, `MAKI_INTERCOM_TIER`, `MAKI_INTERCOM_MODEL`, `MAKI_INTERCOM_CAPS`, `MAKI_MASTER` |
+| `env`           | Read `MAKI_PEONS_DIR`, `MAKI_PEONS_NAME`, `MAKI_PEONS_ROLE`, `MAKI_PEONS_TIER`, `MAKI_PEONS_MODEL`, `MAKI_PEONS_CAPS`, `MAKI_MASTER` |
 | `run`           | Bind and connect Unix sockets (`maki.net`)                   |
 | `agent`         | Start a turn in the receiving session                         |
 | `session_write` | Inject the message as a prompt                                |
@@ -299,13 +301,13 @@ Without the override the sockets live in a directory under your home, so another
 
 That guarantee depends on the directory. `/tmp/maki-intercom`, used when no home directory is available, is world-writable: any local user can create the directory, replace a socket and read what arrives, so treat messages there as coming from anyone on the machine.
 
-`MAKI_INTERCOM_DIR` widens that boundary to whatever the directory you point at allows, which is why the containers recipe keeps every container on one UID. Nothing in the protocol authenticates the sender.
+`MAKI_PEONS_DIR` widens that boundary to whatever the directory you point at allows, which is why the containers recipe keeps every container on one UID. Nothing in the protocol authenticates the sender.
 
 The protocol has no authentication or encryption. It is a local IPC convenience, not a transport for untrusted hosts.
 
 ## Limitations
 
-- Two sessions can announce the same title — two checkouts both called `api`, or two containers both starting in `/work`. Sending to the shared title is then refused with the candidate list instead of silently reaching the wrong pane: address the one you want by id, or pin `MAKI_INTERCOM_NAME` on one of them. The primary `s-<id>.sock` sockets never collide, but the legacy `<name>.sock` alias can still collide the old way — the second to load binds over it — and only senders with no announcement to consult depend on it. A reload of the same session is fine: it removes its own stale sockets first.
+- Two sessions can announce the same title — two checkouts both called `api`, or two containers both starting in `/work`. Sending to the shared title is then refused with the candidate list instead of silently reaching the wrong pane: address the one you want by id, or pin `MAKI_PEONS_NAME` on one of them. The primary `s-<id>.sock` sockets never collide, but the legacy `<name>.sock` alias can still collide the old way — the second to load binds over it — and only senders with no announcement to consult depend on it. A reload of the same session is fine: it removes its own stale sockets first.
 - The task registries — sent and received — and the master's plans are in memory per process. A restart forgets open tasks, owed replies and plans; the message history stays in the session transcript.
 - A master cannot start its puppets: the plugin surface has no process API. `maki_fleet action="list"` reports stale cards; starting those sessions is a shell job.
 - A title change is visible to peers when the announcement lands: instantly on builds with the session-title autocmd, within a heartbeat tick otherwise. A socket file left by a crashed session is never removed — its announcement simply goes stale.

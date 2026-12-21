@@ -2,10 +2,11 @@ min_maki_version = "0.7.4"
 
 # fs_read:  locate the home directory, read peer announcements, probe artifact paths
 # fs_write: create the folder, remove stale socket files, write the announcement/heartbeat
-# env:      read MAKI_INTERCOM_DIR (shared mount), MAKI_INTERCOM_NAME (pinned title), MAKI_INTERCOM_ROLE (one-line role),
-#           MAKI_INTERCOM_TIER / MAKI_INTERCOM_MODEL / MAKI_INTERCOM_CAPS (capability metadata; MODEL is an optional
+# env:      read MAKI_PEONS_DIR (shared mount), MAKI_PEONS_NAME (pinned title), MAKI_PEONS_ROLE (one-line role),
+#           MAKI_PEONS_TIER / MAKI_PEONS_MODEL / MAKI_PEONS_CAPS (capability metadata; MODEL is an optional
 #           override — the session's own model is announced automatically when maki can read it),
 #           MAKI_MASTER (master mode: fleet tool + planning)
+#           (the old MAKI_INTERCOM_* names are still honoured, with a one-time warning)
 # run:      bind and connect Unix sockets (maki.net)
 # agent + session_write: inject an incoming message as a prompt
 [permissions]

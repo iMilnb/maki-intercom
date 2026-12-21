@@ -18,12 +18,22 @@ MAX_CAPS_LEN = 120
 MAX_MODEL_LEN = 40
 -- These constants live above the slice; in the loaded chunk they resolve
 -- as globals, exactly like the plugin's own upvalues.
-ROLE_ENV = "MAKI_INTERCOM_ROLE"
-TIER_ENV = "MAKI_INTERCOM_TIER"
-CAPS_ENV = "MAKI_INTERCOM_CAPS"
-MODEL_ENV = "MAKI_INTERCOM_MODEL"
+ROLE_ENV = "MAKI_PEONS_ROLE"
+TIER_ENV = "MAKI_PEONS_TIER"
+CAPS_ENV = "MAKI_PEONS_CAPS"
+MODEL_ENV = "MAKI_PEONS_MODEL"
+ROLE_ENV_LEGACY = "MAKI_INTERCOM_ROLE"
+TIER_ENV_LEGACY = "MAKI_INTERCOM_TIER"
+CAPS_ENV_LEGACY = "MAKI_INTERCOM_CAPS"
+MODEL_ENV_LEGACY = "MAKI_INTERCOM_MODEL"
 
-local ROLE, TIER, CAPS, MODEL, DENY_ENV
+-- env_get lives above the slice too; load the real one so the fallback
+-- logic under test is the plugin's, not a re-implementation.
+local gstart = assert(src:find("local warned_legacy", 1, true), "env_get marker missing")
+local gstop = assert(src:find("\nlocal function short_id", 1, true), "short_id marker missing")
+env_get = assert(load(src:sub(gstart, gstop - 1) .. "\nreturn env_get", "env_get"))()
+
+local ROLE, ROLE_LEGACY, TIER, CAPS, MODEL, DENY_ENV
 local FILES                                -- path -> content
 local WRITE_PATH, WRITE_CONTENT
 local SNAP, SID = { model = "qwen-auto", cwd = "/work/proj", updated_at = 1 }, "own-id"
@@ -59,10 +69,11 @@ maki = {
   uv = {
     os_getenv = function(name)
       if DENY_ENV then error("permission denied: 'env' not granted for this plugin") end
-      if name == "MAKI_INTERCOM_ROLE" then return ROLE end
-      if name == "MAKI_INTERCOM_TIER" then return TIER end
-      if name == "MAKI_INTERCOM_CAPS" then return CAPS end
-      if name == "MAKI_INTERCOM_MODEL" then return MODEL end
+      if name == "MAKI_PEONS_ROLE" then return ROLE end
+      if name == "MAKI_PEONS_TIER" then return TIER end
+      if name == "MAKI_PEONS_CAPS" then return CAPS end
+      if name == "MAKI_PEONS_MODEL" then return MODEL end
+      if name == "MAKI_INTERCOM_ROLE" then return ROLE_LEGACY end
       return nil
     end,
     cwd = function() return "/work/proj" end,
@@ -129,6 +140,9 @@ end
 -- Capability env fields.
 ROLE = "  owns kernel/sched\n and RCU stalls  "
 check(peer_role() == "owns kernel/sched  and RCU stalls", "role trimmed and folded")
+ROLE, ROLE_LEGACY = nil, "from-legacy"
+check(peer_role() == "from-legacy", "legacy MAKI_INTERCOM_ROLE still read")
+ROLE_LEGACY = nil
 ROLE = string.rep("r", MAX_ROLE_LEN + 50)
 check(#peer_role() == MAX_ROLE_LEN, "role truncated")
 ROLE = nil
