@@ -13,12 +13,11 @@ Every maki session binds a Unix socket named after its session id and announces 
 
 ## Demo
 
-[![maki-peons demo](demo.gif)](https://asciinema.org/a/1275031)
+<img src="demo.gif" alt="maki-peons demo" width="800">
 
 Two `maki-fork` sessions in separate directories take a task each — a read-only audit over ssh and
 a web research question — and report back with `type=status` and `type=reply`. Every message shows
-up as a framed box in the sender's and the receiver's pane. The [recording](https://asciinema.org/a/1275031)
-is two minutes; the GIF above is cut from it.
+up as a framed box in the sender's and the receiver's pane.
 
 ## Requirements
 
