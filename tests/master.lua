@@ -14,6 +14,7 @@ MASTER_ENV = "MAKI_MASTER"
 MAX_PLAN_LEN = 40
 MAX_BRIEF_STEPS = 8
 MAX_BRIEF_AVOID = 4
+MAX_BROADCAST_PEERS = 16
 STALE_AFTER = 300
 OPEN_STATES = { submitted = true, working = true, input_required = true, ack = true }
 
@@ -28,9 +29,9 @@ maki = {
   },
 }
 
-local master_mode, normalise_plan, normalise_list, format_brief, plan_summary =
+local master_mode, normalise_plan, normalise_list, format_brief, plan_summary, broadcast_plan =
   assert(load(code .. [[
-return master_mode, normalise_plan, normalise_list, format_brief, plan_summary]], "master"))()
+return master_mode, normalise_plan, normalise_list, format_brief, plan_summary, broadcast_plan]], "master"))()
 
 local failed = 0
 local function check(ok, desc)
@@ -107,6 +108,26 @@ check(s.open[1].id == "t2", "open sorted oldest first")
 check(plan_summary(pl, reg, "nope", now) == nil, "unknown plan returns nil")
 local es = plan_summary({ e = { created_at = 0, task_ids = {} } }, reg, "e", now)
 check(es.total == 0 and #es.open == 0, "empty plan aggregates to zero")
+
+-- broadcast fan-out: live peers only, self excluded, stale and over-cap named.
+local bp = {
+  { id = "self",  name = "master", fresh = true },
+  { id = "id-a",  name = "iq4",    fresh = true },
+  { id = "id-b",  name = "iq3",    fresh = true },
+  { id = "id-c",  name = "ghost",  fresh = false },
+}
+local bt, bs, bo = broadcast_plan(bp, "self")
+check(#bt == 2 and bt[1].name == "iq4" and bt[2].name == "iq3",
+  "broadcast targets fresh peers, excludes self")
+check(#bs == 1 and bs[1] == "ghost", "stale peers reported, never targeted")
+check(#bo == 0, "no over-cap under the fuse")
+local many = {}
+for i = 1, MAX_BROADCAST_PEERS + 4 do
+  many[i] = { id = "p" .. i, name = "p" .. i, fresh = true }
+end
+local mt, _, mo = broadcast_plan(many, "self")
+check(#mt == MAX_BROADCAST_PEERS and #mo == 4, "fan-out capped, overflow reported")
+check(select("#", broadcast_plan({}, "self")) == 3, "empty fleet fans out to nothing")
 
 if failed > 0 then
   print(failed .. " cases failed")

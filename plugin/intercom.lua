@@ -38,6 +38,8 @@ local MAX_MODEL_LEN = 40
 local MAX_PLAN_LEN = 40
 local MAX_BRIEF_STEPS = 8
 local MAX_BRIEF_AVOID = 4
+local MAX_BROADCAST_LEN = 400  -- one-line announcement cap
+local MAX_BROADCAST_PEERS = 16 -- fan-out fuse against a looping master
 local PEER_TTL_SECONDS = 30  -- an announcement older than this is stale
 local HEARTBEAT_SECONDS = 10 -- announcement refresh cadence
 local DEFAULT_SESSION_TITLE = "New session"
@@ -699,6 +701,7 @@ local function handle_incoming(conn)
     reply    = "📥 ← " .. from,
     question = "💬 ← " .. from,
     status   = "📊 ← " .. from,
+    broadcast = "📢 ← " .. from,
   }
   local label = label_map[msg_type] or ("📥 ← " .. from)
 
@@ -1138,6 +1141,7 @@ maki.api.register_prompt_hint({
 
 Messages wrapped in ASCII boxes (┌─ 📥 ← ...) are from another maki session, NOT from the user.
 Handle them as agent-to-agent communication:
+- A 📢 broadcast box is a fleet-wide announcement from the master: heed it, but it owes no reply (answer with type="status" only if it asks for one).
 - Reply using the `intercom` tool with type="reply" and the task id as reply_to.
 - Questions back to the sender: use intercom type="question".
 - To answer the sender, `to` may be its display name (the box header label) or the session id shown as (from <id>) in the header; ids keep working after a rename. On a name-ambiguity error, ask the user which session and resend by id.
@@ -1244,6 +1248,25 @@ local function plan_summary(plans_tbl, registry_tbl, plan_id, now)
   return s
 end
 
+-- Broadcast fan-out (pure, tested): fresh peers only — a stale announcement is
+-- a dead session, and its socket would only fail the send — excluding self.
+-- The cap is a fuse against a master looping broadcasts at a growing fleet.
+local function broadcast_plan(peers, self_id)
+  local targets, stale, over = {}, {}, {}
+  for _, p in ipairs(peers) do
+    if p.id ~= self_id then
+      if not p.fresh then
+        stale[#stale + 1] = tostring(p.name)
+      elseif #targets >= MAX_BROADCAST_PEERS then
+        over[#over + 1] = tostring(p.name)
+      else
+        targets[#targets + 1] = p
+      end
+    end
+  end
+  return targets, stale, over
+end
+
 if MASTER then
   -- What a tier means for routing decisions, shown next to every peer so
   -- the model doing the routing cannot miss the difference between "smart
@@ -1327,6 +1350,8 @@ action="dispatch" — send one structured task brief (goal, steps, avoid, report
 
 action="status" — rollup per plan: finished/total, and every open task with state, age and STALE flags.
 
+action="broadcast" — one announcement (content) to every live peer at once. It arrives as a 📢 box the receivers owe no reply to — no task, no tracking. For fleet-wide notices only ("pause work", "host reboots at 18:00"); work always goes through action="dispatch" with its tracking. Stale sessions are skipped and reported. One broadcast replaces N messages — do not use it to repeat.
+
 Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck input_required or STALE need you: answer the question, or resend one clearer brief — then escalate to the user.]],
 
     schema = {
@@ -1334,7 +1359,7 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
       properties = {
         action = {
           type = "string",
-          enum = { "list", "dispatch", "status" },
+          enum = { "list", "dispatch", "status", "broadcast" },
           description = "Default: list.",
           required = true,
         },
@@ -1345,6 +1370,10 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
         to = {
           type = "string",
           description = "dispatch: peer name from action=list.",
+        },
+        content = {
+          type = "string",
+          description = "broadcast: announcement text (single line, max 400 chars). Announcements only — work goes through dispatch.",
         },
         goal = {
           type = "string",
@@ -1446,6 +1475,65 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
         }
       end
 
+      if action == "broadcast" then
+        if type(input.content) ~= "string" or input.content:match("%S") == nil then
+          return {
+            llm_output = 'error: broadcast needs non-empty content\n(announcements only; work goes through action="dispatch")',
+            is_error = true,
+          }
+        end
+        local text = input.content:match("^%s*(.-)%s*$"):gsub("[\r\n]+", " ")
+        if #text > MAX_BROADCAST_LEN then text = text:sub(1, MAX_BROADCAST_LEN) end
+        local targets, stale, over = broadcast_plan(all_peers(), session_id)
+        if #targets == 0 then
+          return {
+            llm_output = "broadcast: nobody live to hear it"
+              .. (#stale > 0 and (" (stale: " .. table.concat(stale, ", ") .. ")") or "")
+              .. "\n(run action=list first)",
+            is_error = true,
+          }
+        end
+        local delivered, failed = {}, {}
+        for _, peer in ipairs(targets) do
+          local msg = {
+            from = session_name,
+            from_id = session_id,
+            to = peer.name,
+            to_id = peer.id,
+            type = "broadcast",
+            content = text,
+            v = 2,
+            ts = os.time(),
+            id = short_id(),
+          }
+          local derr = deliver(peer, msg)
+          if derr then
+            failed[#failed + 1] = peer.name .. " (" .. derr .. ")"
+          else
+            delivered[#delivered + 1] = peer.name
+          end
+        end
+        if #delivered == 0 then
+          return {
+            llm_output = "error: broadcast reached nobody: " .. table.concat(failed, ", "),
+            is_error = true,
+          }
+        end
+        local lines = { "✓ broadcast → " .. table.concat(delivered, ", ")
+          .. " (" .. #delivered .. " delivered)" }
+        if #failed > 0 then lines[#lines + 1] = "  failed: " .. table.concat(failed, ", ") end
+        if #stale > 0 then lines[#lines + 1] = "  skipped stale: " .. table.concat(stale, ", ") end
+        if #over > 0 then
+          lines[#lines + 1] = "  over the " .. MAX_BROADCAST_PEERS
+            .. "-peer cap: " .. table.concat(over, ", ")
+        end
+        return {
+          llm_output = table.concat(lines, "\n"),
+          body = send_box({ from = session_name, to = "fleet (" .. #delivered .. ")",
+                            type = "broadcast", content = text }),
+        }
+      end
+
       if action == "status" then
         local names = {}
         if input.plan ~= nil then
@@ -1477,7 +1565,7 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
 
       return {
         llm_output = "error: unknown action: " .. tostring(input.action)
-          .. " (list, dispatch, status)",
+          .. " (list, dispatch, status, broadcast)",
         is_error = true,
       }
     end,
@@ -1491,6 +1579,7 @@ You orchestrate other maki sessions; the user gives orders to you.
 - Decompose orders into small tasks and dispatch them with maki_fleet action="dispatch" (goal/steps/avoid/report). Puppets run weaker models: numbered concrete steps beat prose, and REPORT defines done.
 - Route by capability (maki_fleet action="list"): strong = open-ended reasoning; medium = capable but less precise than you, review its output before accepting it; light = mechanical only (greps, renames, formats, log triage), verify everything it reports.
 - Group related dispatches under plan="campaign-name" and follow progress with maki_fleet action="status".
+- Fleet-wide notices ("pause work", "the API key rotated") go out as maki_fleet action="broadcast" content="...": a 📢 announcement no puppet owes a reply to. Never broadcast work — dispatch it.
 - Never silently take a puppet's task back while it is working. On failed or STALE: resend once with a clearer brief, then tell the user.
 - When all of a plan's tasks are terminal, synthesise the results into one answer for the user.]],
   })

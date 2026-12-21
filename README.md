@@ -194,6 +194,7 @@ Each puppet announces the model its own session runs, so there is nothing to set
 
 - `action="dispatch"` — send one task brief (`goal`, numbered `steps`, `avoid`, `report`). The brief renders as a rigid GOAL / STEPS / DO NOT / REPORT block, because puppet models follow numbered steps far better than prose and the REPORT line defines *done* before the work starts. A `light`-tier puppet additionally gets a `MUST DO` close-the-loop line inside its received box.
 - `action="status"` — rollup per `plan="name"`: finished/total, plus every open task with state, age and STALE flags. A task sitting at `input_required` is the master's to unblock; a STALE one gets one clearer resend, then the user is told.
+- `action="broadcast"` — one announcement (`content`) to every live peer at once. It arrives as a 📢 box the puppets owe no reply to — no task, no tracking, stale sessions skipped and reported. Announcements only ("pause work", "host reboots at 18:00"); work goes through `dispatch`, and one broadcast replaces N messages rather than repeating them.
 
 In practice the master's first call and one routed dispatch look like this — the tier notes arrive with the fleet, so the routing model cannot miss them:
 
@@ -224,6 +225,13 @@ Later, with a second brief out to `iq3`, the campaign is one call:
 maki_fleet({ action = "status", plan = "boot-hang" })
 --   plan "boot-hang": 1/2 finished — 1 completed, 1 input_required
 --     #c3d4e5 → iq4 [input_required] 6m ago
+```
+
+And the greeting case that motivated `broadcast` — one call, every pane hears it, nobody owes a reply:
+
+```lua
+maki_fleet({ action = "broadcast", content = "Hello fleet — standing by for tasks." })
+-- ✓ broadcast → iq3, iq4 (2 delivered)
 ```
 
 The loop itself is the existing plumbing: a dispatched task is injected into the puppet's session, its replies and states advance the task in the master's registry, artifacts come back as paths. What the plugin cannot do is start puppets — there is no process API — so `list` reports it `STALE — heartbeat lost` and you start that maki yourself. Plans live in memory like the task registries: a master restart forgets them.
