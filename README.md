@@ -66,7 +66,7 @@ session_write = true
 
 Keep the `min_maki_version` line. A local install does not inherit the manifest's floor, so without it an maki older than 0.7.4 still loads the file and then dies inside the background listener — the Unix socket API is missing — with nothing better than `plugin global/init.lua: spawned task failed`. With the floor set, maki skips the file and warns at startup instead.
 
-Restart maki, or run `/reload`, and approve the permissions it asks for. A symlink works too (`ln -s .../maki-peons/plugin/intercom.lua ~/.config/maki/lua/intercom.lua`), which keeps a `git pull` live.
+Restart maki and approve the permissions it asks for. Upgrading a live session needs a full restart too: as of maki 0.7.4 `/reload` does not re-run config-dir plugins (verified with a peer — no rebind, no re-announce). A symlink works too (`ln -s .../maki-peons/plugin/intercom.lua ~/.config/maki/lua/intercom.lua`), which makes every `git pull` live at the next restart.
 
 ## Usage
 

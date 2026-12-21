@@ -16,7 +16,7 @@ PEER_TTL_SECONDS = 30
 PEER_GONE_SECONDS = 3 * 3600
 MAX_ROLE_LEN = 80
 MAX_CAPS_LEN = 120
-MAX_MODEL_LEN = 40
+MAX_MODEL_LEN = 64
 -- These constants live above the slice; in the loaded chunk they resolve
 -- as globals, exactly like the plugin's own upvalues.
 ROLE_ENV = "MAKI_PEONS_ROLE"
