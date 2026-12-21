@@ -5,7 +5,7 @@ local src_path = "plugin/intercom.lua"
 local src = assert(io.open(src_path, "r")):read("a")
 
 local start = assert(src:find("local function normalise_artifacts", 1, true), "normalise_artifacts marker missing")
-local stop = assert(src:find("-- ─── peer cards", start, true), "peer cards marker missing")
+local stop = assert(src:find("-- ─── peer registry", start, true), "peer registry marker missing")
 local code = src:sub(start, stop - 1)
 
 -- The two functions read their limits from the enclosing file's constants,

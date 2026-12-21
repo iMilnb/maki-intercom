@@ -1,12 +1,16 @@
 -- maki-intercom: agent-to-agent messaging between maki sessions.
--- Every session listens on <socket-dir>/<name>.sock. MAKI_INTERCOM_DIR moves
--- the directory and MAKI_INTERCOM_NAME overrides the name; the defaults are
--- ~/.local/state/maki/intercom and the basename of the working directory.
--- Incoming messages are injected as framed boxes so the agent and the user
--- can tell them apart from typed input. Tasks are tracked through explicit
--- states (working, input_required, completed, failed, cancelled); each
--- session also drops a <name>.card.json beside its socket so /intercom can
--- show who is on the wire and what they own (MAKI_INTERCOM_ROLE tags it).
+-- Every session binds <socket-dir>/s-<session-id>.sock and announces itself
+-- as peers/<id>.json — a heartbeat refreshed every 10 seconds; readers
+-- treat anything older than 30 as dead. Peers address it by title (pinned
+-- with MAKI_INTERCOM_NAME, else the live /rename title, else the working
+-- directory basename) or by session id; a legacy <name>.sock alias keeps
+-- pre-registry senders working. MAKI_INTERCOM_DIR moves the directory;
+-- defaults are ~/.local/state/maki/intercom and /tmp/maki-intercom without
+-- a home directory. Incoming messages are injected as framed boxes so the
+-- agent and the user can tell them apart from typed input. Tasks are tracked
+-- through explicit states (working, input_required, completed, failed,
+-- cancelled); the announcement lets /intercom show who is on the wire, what
+-- they own (MAKI_INTERCOM_ROLE tags it) and which model they run.
 --
 -- Under the home directory the socket path is user-private: other local users
 -- can neither create the directory nor connect to the sockets inside it. The
@@ -21,6 +25,7 @@ local TIER_ENV = "MAKI_INTERCOM_TIER"
 local CAPS_ENV = "MAKI_INTERCOM_CAPS"
 local MODEL_ENV = "MAKI_INTERCOM_MODEL"
 local MASTER_ENV = "MAKI_MASTER"
+local PEERS_DIR_NAME = "peers"
 local FALLBACK_SOCKET_DIR = "/tmp/maki-intercom"
 local MAX_BOX_WIDTH = 70   -- total terminal cells, borders included
 local MIN_BOX_INNER = 16   -- keep tiny messages from collapsing
@@ -33,8 +38,11 @@ local MAX_MODEL_LEN = 40
 local MAX_PLAN_LEN = 40
 local MAX_BRIEF_STEPS = 8
 local MAX_BRIEF_AVOID = 4
+local PEER_TTL_SECONDS = 30  -- an announcement older than this is stale
+local HEARTBEAT_SECONDS = 10 -- announcement refresh cadence
+local DEFAULT_SESSION_TITLE = "New session"
 
--- Sent tasks: task_id → { to, sent_at, state, content_preview, plan }
+-- Sent tasks: task_id → { to, to_id, sent_at, state, content_preview, plan }
 local registry = {}
 -- Received tasks we have not answered yet: task_id → { from, received_at, answered, content_preview }
 local incoming = {}
@@ -53,7 +61,7 @@ end
 local function cwd_basename()
   local cwd = maki.uv.cwd()
   -- uv.cwd() is nil when the working directory cannot be read, and
-  -- fs.basename() takes a string. peer_name() runs at module load, so an
+  -- fs.basename() takes a string. current_name() runs at module load, so an
   -- unguarded call here would take the whole plugin down with it.
   if type(cwd) ~= "string" or cwd == "" then return "unknown" end
   return maki.fs.basename(cwd) or "unknown"
@@ -67,34 +75,42 @@ local function valid_peer_name(name)
   return true
 end
 
--- A send target may be a full path or a bare project directory name; both
--- reduce to a peer name, which then has to pass valid_peer_name before it is
--- allowed near socket_path(). Without that, to="../x" silently aims at a file
--- outside the socket dir and the failure shows up as a confusing connect error.
-local function resolve_name(to)
-  if to:sub(1, 1) == "/" then
-    return maki.fs.basename(to)
-  end
-  return to
-end
-
--- Returns the peer name and a short label for where it came from, the same
--- pattern as socket_dir(). Sessions that would otherwise collide on their
--- directory basename — two containers both starting in /work — set the env.
-local function peer_name()
+-- The display name follows the session. MAKI_INTERCOM_NAME pins it (two
+-- containers sharing a basename, or a fleet wanting names stable across
+-- renames); else it is the session title — what /rename sets or maki's
+-- auto-generated title — when that differs from maki's default; else the
+-- cwd basename, as before. session.read is guarded: builds without it just
+-- skip the title step. Returns the name and a short label for its source.
+local function current_name(snap)
   local ok, override = pcall(maki.uv.os_getenv, NAME_ENV)
   if ok and override ~= nil then
-    local name = tostring(override):match("^%s*(.-)%s*$")
-    if valid_peer_name(name) then
-      return name, "$" .. NAME_ENV
-    end
+    local pinned = tostring(override):match("^%s*(.-)%s*$")
+    if valid_peer_name(pinned) then return pinned, "$" .. NAME_ENV end
     maki.log.warn("intercom: ignoring " .. NAME_ENV .. " '" .. tostring(override)
       .. "': the peer name must be one non-empty path component")
+  end
+  if snap == nil then
+    local rok, read = pcall(maki.session.read)
+    snap = rok and type(read) == "table" and read or nil
+  end
+  local title = snap and snap.title
+  if type(title) == "string" and title ~= "" and title ~= DEFAULT_SESSION_TITLE then
+    local folded = title:gsub("%s+", " "):match("^%s*(.-)%s*$")
+    if valid_peer_name(folded) then return folded, "title" end
+    maki.log.warn("intercom: ignoring session title '" .. title
+      .. "': not usable as one path component")
   end
   return cwd_basename(), "cwd"
 end
 
-local PEER_NAME, PEER_NAME_SOURCE = peer_name()
+-- The stable address: maki's session id. Plugin load can run before any
+-- session is focused, so fall back to a cwd label until the listener
+-- resolves the real id; a headless sender without a session keeps the label.
+local function stable_id()
+  local ok, sid = pcall(maki.session.current)
+  if not ok or not sid then return "cwd-" .. cwd_basename() end
+  return tostring(sid)
+end
 
 -- Returns the directory and a short label for where it came from, so /intercom
 -- can show which rule produced the path.
@@ -117,8 +133,26 @@ end
 
 local SOCKET_DIR, SOCKET_DIR_SOURCE = socket_dir()
 
-local function socket_path(name)
-  return SOCKET_DIR .. "/" .. name .. ".sock"
+-- The real session id can arrive only after load (no session focused yet);
+-- everything embedding it (socket name, announcement, sender label) follows
+-- these two, refreshed by ensure_session_id/announce in the listener.
+local session_id = stable_id()
+local session_name, SESSION_NAME_SOURCE = current_name()
+-- The path start_listener actually bound; announcements advertise this so
+-- name and id resolution always connect to a listening socket, even if the
+-- real session id is adopted later by the heartbeat.
+local bound_socket = nil
+
+local function socket_path(sid)
+  return SOCKET_DIR .. "/s-" .. sid .. ".sock"
+end
+
+-- Pre-registry builds bound <name>.sock (the pinned or cwd label). Keep
+-- binding that path as an alias so un-updated senders still reach this
+-- session; it is a load-time snapshot, best effort: a same-name session
+-- may already own it, in which case the primary socket still works.
+local function legacy_socket_path()
+  return SOCKET_DIR .. "/" .. session_name .. ".sock"
 end
 
 -- ─── box formatting ───────────────────────────────────────────────────────
@@ -260,13 +294,24 @@ local function task_header(msg)
   return line
 end
 
+local function peer_socket(peer)
+  if peer.legacy_name then
+    return SOCKET_DIR .. "/" .. peer.legacy_name .. ".sock"
+  end
+  if type(peer.socket) == "string" and peer.socket ~= "" then
+    return peer.socket
+  end
+  return socket_path(peer.id)
+end
+
 -- Connect, send, close in one place so no validation path can leak a live
--- connection. Returns an error string, nil on success.
-local function deliver(target, msg)
-  local conn, err = maki.net.connect_unix(socket_path(target), { timeout = 10 })
+-- connection. `peer` comes from resolve_peer; legacy peers reach their name
+-- socket. Returns an error string, nil on success.
+local function deliver(peer, msg)
+  local conn, err = maki.net.connect_unix(peer_socket(peer), { timeout = 10 })
   if not conn then
-    return "cannot reach '" .. target .. "': " .. (err or "?")
-      .. "\nIs maki running in that project with the intercom plugin?"
+    return "cannot reach '" .. peer.name .. "' (" .. peer.id .. "): " .. (err or "?")
+      .. "\nIs maki running there with the intercom plugin?"
   end
   local serr = send_json(conn, msg)
   conn:close()
@@ -371,10 +416,14 @@ local function format_artifacts(list, probe)
   return lines
 end
 
--- ─── peer cards ───────────────────────────────────────────────────────────
--- The Agent Card idea, kept local: each session writes a small JSON file
--- next to its socket, so /intercom can answer "who is on the wire, and
--- what are they working on" once more than two sessions share a directory.
+-- ─── peer registry ────────────────────────────────────────────────────────
+-- Each session announces itself in peers/<session-id>.json beside its
+-- sockets: id, current display name, cwd, project, model, and this fork's
+-- capability fields (role/tier/caps) for fleet routing — plus a heartbeat
+-- stamp. A peer whose announcement is older than PEER_TTL_SECONDS is dead
+-- (its process is gone or froze), and its socket file does not prove
+-- otherwise, so resolution only trusts fresh entries. The addressing model
+-- comes from upstream PR #3 by @lbartoletti, merged with the card fields.
 
 local function peer_role()
   local ok, override = pcall(maki.uv.os_getenv, ROLE_ENV)
@@ -412,8 +461,9 @@ local function peer_caps()
   return caps
 end
 
--- Free-form model label ("Qwen3-Coder-UD-IQ4_XS"), so a master sees the
--- actual model next to the tier instead of guessing from the peer name.
+-- MAKI_INTERCOM_MODEL overrides the announced model; without it the session
+-- snapshot's own model is announced. Free-form ("Qwen3-Coder-UD-IQ4_XS"),
+-- so a master sees the actual model next to the tier instead of guessing.
 local function peer_model()
   local ok, override = pcall(maki.uv.os_getenv, MODEL_ENV)
   if not ok or override == nil then return "" end
@@ -423,63 +473,177 @@ local function peer_model()
 end
 
 -- Cached for the incoming handler: a light-tier session gets a stronger
--- close-the-loop nudge on every task it receives.
+-- close-the-loop nudge on every task it receives. Announcements re-read the
+-- tier live (announce_tier); the cache exists so the warning fires once.
 local PEER_TIER = peer_tier()
 
-local function card_path(name)
-  return SOCKET_DIR .. "/" .. name .. ".card.json"
+-- Tier for the announcement: cheap re-read each time, no warning here —
+-- peer_tier() already reported a bad value once at load.
+local function announce_tier()
+  local ok, override = pcall(maki.uv.os_getenv, TIER_ENV)
+  if not ok or override == nil then return "" end
+  local tier = tostring(override):match("^%s*(.-)%s*$"):lower()
+  return TIERS[tier] and tier or ""
 end
 
--- Plain table build so the content is testable without touching a filesystem.
-local function card_table()
-  local cwd = maki.uv.cwd()
+-- At plugin load no session may be focused yet, so the id can still be the
+-- cwd label. Resolve the real id before binding: the socket name, the
+-- announcement file and the sender label must all use it, or a rename is
+-- ignored and the snapshot reads empty.
+local function ensure_session_id()
+  if session_id:sub(1, 4) ~= "cwd-" then return true end
+  local ok, sid = pcall(maki.session.current)
+  if not ok or not sid then return false end
+  session_id = tostring(sid)
+  local rok, snap = pcall(maki.session.read, { session = session_id })
+  session_name = current_name(rok and type(snap) == "table" and snap or nil)
+  return true
+end
+
+-- Own announcement: env capability fields win over the session snapshot;
+-- model falls back to the snapshot's real model, so a master sees live
+-- truth without any env on the puppet.
+local function own_snapshot()
+  local ok, snap = pcall(maki.session.read, { session = session_id })
+  local read = ok and type(snap) == "table" and snap or nil
+  local cwd = (read and read.cwd) or maki.uv.cwd()
+  local model = peer_model()
+  if model == "" and read and type(read.model) == "string" then
+    model = read.model:match("^%s*(.-)%s*$"):gsub("[\r\n]+", " "):sub(1, MAX_MODEL_LEN)
+  end
   return {
-    name = PEER_NAME,
+    id = session_id,
+    name = session_name,
     project = cwd_basename(),
     cwd = type(cwd) == "string" and cwd or nil,
-    socket = socket_path(PEER_NAME),
+    socket = bound_socket or socket_path(session_id),
+    model = model ~= "" and model or nil,
     role = peer_role(),
-    tier = peer_tier(),
+    tier = announce_tier(),
     caps = peer_caps(),
-    model = peer_model(),
-    started_at = os.time(),
+    updated_at = read and read.updated_at or nil,
+    ts = os.time(),
   }
 end
 
-local function write_card()
-  local data = maki.json.encode(card_table())
-  if not data then return "json encode failed" end
-  return maki.fs.atomic_write(card_path(PEER_NAME), data)
+local function peer_path(id)
+  return SOCKET_DIR .. "/" .. PEERS_DIR_NAME .. "/" .. id .. ".json"
 end
 
--- Cards outlive crashed sessions and reload races, and there is no shutdown
--- hook to remove them, so readers decide what is live: no socket, no peer.
--- Returns the decoded cards (peer → table); `live` mirrors the socket list.
-local function read_cards(sock_names)
-  local live, cards = {}, {}
-  for _, n in ipairs(sock_names) do live[n] = true end
-  local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.card.json" })
+local function announce()
+  local merr = maki.fs.mkdir(SOCKET_DIR .. "/" .. PEERS_DIR_NAME, { parents = true })
+  if merr then
+    maki.log.warn("intercom: cannot create peers dir: " .. merr)
+    return
+  end
+  local data, derr = maki.json.encode(own_snapshot())
+  if not data then
+    maki.log.warn("intercom: cannot encode announcement: " .. (derr or "?"))
+    return
+  end
+  local werr = maki.fs.atomic_write(peer_path(session_id), data)
+  if werr then
+    maki.log.warn("intercom: cannot write announcement: " .. werr)
+  end
+end
+
+-- All announced peers, each entry carrying a `fresh` flag (heartbeat within
+-- the TTL). Malformed or unreadable files are skipped. maki.fs.dir may hand
+-- back {name, type} pairs instead of bare names; accept both shapes.
+local function all_peers()
+  local dir = SOCKET_DIR .. "/" .. PEERS_DIR_NAME
+  local files = maki.fs.dir(dir, { pattern = "*.json" })
+  local peers, now = {}, os.time()
   if files then
-    for _, f in ipairs(files) do
-      local peer = f:match("(.*)%.card%.json")
-      if peer and valid_peer_name(peer) and not cards[peer] then
-        local text = maki.fs.read(card_path(peer))
-        local card = text and maki.json.decode(text)
-        if type(card) == "table" then cards[peer] = card end
+    for _, entry in ipairs(files) do
+      local f = type(entry) == "table" and entry[1] or entry
+      local id = type(f) == "string" and f:match("(.*)%.json") or nil
+      if id and valid_peer_name(id) then
+        local text = maki.fs.read(dir .. "/" .. f)
+        local p = text and maki.json.decode(text)
+        if type(p) == "table" and type(p.id) == "string"
+            and type(p.name) == "string" and type(p.ts) == "number" then
+          p.fresh = (now - p.ts) <= PEER_TTL_SECONDS
+          peers[#peers + 1] = p
+        end
       end
     end
   end
-  return cards, live
+  table.sort(peers, function(a, b) return a.name < b.name end)
+  return peers
 end
 
--- Reachable peers by socket file, sorted; empty when the directory cannot be
--- read. Shared by /intercom and the fleet view.
+-- Resolution only trusts live announcements.
+local function list_peers()
+  local out = {}
+  for _, p in ipairs(all_peers()) do
+    if p.fresh then out[#out + 1] = p end
+  end
+  return out
+end
+
+-- One line describing a peer for error listings and status output.
+local function describe_peer(p)
+  return string.format("%s (id %s, model %s, cwd %s%s, updated %s)",
+    p.name, p.id, tostring(p.model or "?"), tostring(p.cwd or "?"),
+    (type(p.tier) == "string" and p.tier ~= "") and (", tier " .. p.tier) or "",
+    p.updated_at and os.date("%Y-%m-%d %H:%M", p.updated_at) or "?")
+end
+
+-- Resolve a user-supplied target to a peer. Ids win; a unique current name
+-- resolves; only fresh announcements count. On ambiguity the result is an
+-- error listing every candidate (the caller must not guess which session
+-- the user meant). Unknown names keep the legacy <name>.sock probe for
+-- pre-registry peers, and id-shaped strings go straight to a direct socket
+-- connect; a dead one fails at connect with an honest error, never a
+-- wrong guess.
+local function resolve_peer(to)
+  if type(to) ~= "string" then
+    return nil, "error: invalid target '" .. tostring(to)
+      .. "': expected the peer's current name or session id"
+  end
+  local target = to
+  if target:sub(1, 1) == "/" then
+    target = maki.fs.basename(to) or to
+  end
+  if not valid_peer_name(target) then
+    return nil, "error: invalid target '" .. tostring(to)
+      .. "': expected the peer's current name or session id, one non-empty path component"
+  end
+  local peers = list_peers()
+  for _, p in ipairs(peers) do
+    if p.id == target then return p end
+  end
+  local matches = {}
+  for _, p in ipairs(peers) do
+    if p.name == target then matches[#matches + 1] = p end
+  end
+  if #matches == 1 then return matches[1] end
+  if #matches == 0 then
+    local id_shaped = #target >= 20 and target:match("^[%w%-]+$") ~= nil
+    if id_shaped then
+      return { id = target, name = target, legacy_id = true }
+    end
+    return { id = "legacy-" .. target, name = target, legacy_name = target }
+  end
+  local lines = { "error: '" .. target .. "' matches " .. #matches
+    .. " live sessions. Ask the user (the `question` tool) which one, then send again with to = that session's id:" }
+  for _, p in ipairs(matches) do
+    lines[#lines + 1] = "  - " .. describe_peer(p)
+  end
+  return nil, table.concat(lines, "\n")
+end
+
+-- Sockets still on disk without a fresh announcement: pre-registry peers
+-- (or frozen ones), listed so mixed fleets stay visible.
 local function socket_names()
   local names = {}
   local files = maki.fs.dir(SOCKET_DIR, { pattern = "*.sock" })
   if files then
-    for _, f in ipairs(files) do
-      names[#names + 1] = f:match("(.*)%.sock") or f
+    for _, entry in ipairs(files) do
+      local f = type(entry) == "table" and entry[1] or entry
+      local n = type(f) == "string" and f:match("(.*)%.sock") or nil
+      if n then names[#names + 1] = n end
     end
     table.sort(names)
   end
@@ -505,6 +669,7 @@ local function handle_incoming(conn)
   if msg_type == "task" and type(msg.id) == "string" and msg.id ~= "" then
     incoming[msg.id] = {
       from = from,
+      from_id = tostring(msg.from_id or ""),
       received_at = os.time(),
       answered = false,
       content_preview = tostring(msg.content or ""):sub(1, 80),
@@ -534,8 +699,14 @@ local function handle_incoming(conn)
   }
   local label = label_map[msg_type] or ("📥 ← " .. from)
 
-  -- Header line with the task id and plan, if the sender supplied one.
+  -- Header line with the task id and plan, if the sender supplied one, plus
+  -- the sender's session id so the receiver can reply by id even when
+  -- display names are ambiguous or change.
   local task_line = task_header(msg)
+  if type(msg.from_id) == "string" and msg.from_id ~= "" then
+    if task_line ~= "" then task_line = task_line .. " " end
+    task_line = task_line .. "(from " .. msg.from_id .. ")"
+  end
   local body = ""
   if task_line ~= "" then body = task_line .. "\n" end
   body = body .. tostring(msg.content or "")
@@ -590,8 +761,16 @@ local function start_listener()
     return
   end
 
-  local name = PEER_NAME
-  local path = socket_path(name)
+  -- At load no session may be focused yet; wait for the real id (40 ×
+  -- 250ms) before binding, so the socket, the announcement and the sender
+  -- label all carry it. A headless sender without a session keeps the cwd
+  -- fallback label.
+  for _ = 1, 40 do
+    if ensure_session_id() then break end
+    maki.async.sleep(250)
+  end
+
+  local path = socket_path(session_id)
 
   -- struct sockaddr_un holds ~107 bytes on Linux and ~103 on macOS.
   if #path > 100 then
@@ -607,37 +786,60 @@ local function start_listener()
     maki.log.error("intercom: listen failed: " .. (err or "?"))
     return
   end
+  bound_socket = path
 
-  maki.log.info("intercom: listening on " .. path
-    .. " (name " .. PEER_NAME_SOURCE .. ", dir " .. SOCKET_DIR_SOURCE .. ")")
-
-  -- A card failure must not take the listener down: peers still see the
-  -- socket, they just lose the role tag.
-  local cerr = write_card()
-  if cerr then
-    maki.log.warn("intercom: could not write peer card: " .. tostring(cerr))
-  end
-
-  while true do
-    local conn, aerr = listener:accept()
-    if not conn then
-      if aerr then
-        -- A failed accept must not kill the listener: log it and retry.
-        maki.log.warn("intercom: accept failed: " .. aerr)
-        maki.async.sleep(250)
-      else
-        maki.log.info("intercom: listener closed")
-        break
-      end
-    else
-      maki.async.run(function()
-        local ok, herr = pcall(handle_incoming, conn)
-        if not ok then
-          maki.log.error("intercom: handler failed: " .. tostring(herr))
-        end
-      end)
+  -- Legacy alias for pre-registry senders; best effort: a same-name
+  -- session may already own it, in which case the primary socket still
+  -- works.
+  local legacy_path = legacy_socket_path()
+  local legacy_listener = nil
+  if legacy_path ~= path then
+    maki.fs.rm(legacy_path, { force = true })
+    legacy_listener = maki.net.listen_unix(legacy_path)
+    if not legacy_listener then
+      maki.log.warn("intercom: legacy socket " .. legacy_path
+        .. " unavailable, primary socket still listening")
     end
   end
+
+  -- A failed announcement must not take the listener down: peers just do
+  -- not see this session under its name until the heartbeat succeeds.
+  announce()
+
+  maki.log.info("intercom: listening on " .. path .. " as '" .. session_name
+    .. "' (name from " .. SESSION_NAME_SOURCE .. ", id " .. session_id
+    .. ", dir " .. SOCKET_DIR_SOURCE .. ")"
+    .. (legacy_listener and (", legacy " .. legacy_path) or ""))
+
+  -- One accept loop per listener: accept() blocks with no timeout, so the
+  -- legacy alias needs its own task (same handler, same protocol).
+  local function serve(l)
+    while true do
+      local conn, aerr = l:accept()
+      if not conn then
+        if aerr then
+          -- A failed accept must not kill the listener: log it and retry.
+          maki.log.warn("intercom: accept failed: " .. aerr)
+          maki.async.sleep(250)
+        else
+          maki.log.info("intercom: listener closed")
+          break
+        end
+      else
+        maki.async.run(function()
+          local ok, herr = pcall(handle_incoming, conn)
+          if not ok then
+            maki.log.error("intercom: handler failed: " .. tostring(herr))
+          end
+        end)
+      end
+    end
+  end
+
+  if legacy_listener then
+    maki.async.spawn(function() serve(legacy_listener) end)
+  end
+  serve(listener)
 end
 
 -- ─── tool ─────────────────────────────────────────────────────────────────
@@ -648,7 +850,9 @@ maki.api.register_tool({
   description = [[Send a message to another maki agent session via Unix socket.
 
 Use this to coordinate with a worker or orchestrator in another project.
-The target is the peer's name: its project directory basename ("agent-gateway"), or the name it set with MAKI_INTERCOM_NAME.
+The target is the other session's current display name: the name pinned with MAKI_INTERCOM_NAME, its title (what /rename sets, or the auto-generated title), else its working-directory basename.
+Only the current name resolves: after a rename the old name stops working, but a session id (shown as "(from <id>)" in a received box header) always works.
+If a name matches several live sessions the tool errors and lists the candidates (model, cwd, dates, id): ask the user which one with the question tool, then resend with to set to that id.
 
 Message types:
 - "task": assign work to another session (default)
@@ -664,7 +868,7 @@ A reply without state means completed. Older peers never send state and behave a
 Large payloads: do not paste build logs, dmesg output or patch series into content. Write them to a file and pass absolute paths via artifacts=[{path, note}]; the receiving session reads them from the shared filesystem (both sessions must share it).
 
 If you received a boxed message (┌─ 📥 ← ...), it came from another agent.
-Reply using intercom with type="reply" and the task id as reply_to.
+Reply using intercom with type="reply" and the task id as reply_to. To answer the sender, `to` may be its display name (the label in the box header) or the session id shown as (from <id>) in the header line.
 Keep progress notes short — the user watches both panes visually.]],
 
   schema = {
@@ -672,7 +876,7 @@ Keep progress notes short — the user watches both panes visually.]],
     properties = {
       to = {
         type = "string",
-        description = "Target: peer name — project basename (e.g. 'agent-gateway'), a MAKI_INTERCOM_NAME override, or a full path.",
+        description = "Target: the peer's current display name (pinned MAKI_INTERCOM_NAME, session title, or cwd basename), its session id, or a full path (reduced to its basename).",
         required = true,
       },
       content = {
@@ -718,20 +922,25 @@ Keep progress notes short — the user watches both panes visually.]],
   end,
 
   handler = function(input)
-    local target = type(input.to) == "string" and resolve_name(input.to)
-    if not valid_peer_name(target) then
-      return {
-        llm_output = "error: invalid target '" .. tostring(input.to) ..
-          "': expected the peer's name (its project directory basename or " ..
-          "MAKI_INTERCOM_NAME), one non-empty path component",
-        is_error = true,
-      }
+    -- Refresh our own display name before sending, so `from` is never the
+    -- previous title between heartbeats.
+    local fresh, fresh_src = current_name()
+    if fresh ~= session_name then
+      session_name, SESSION_NAME_SOURCE = fresh, fresh_src
+      announce()
     end
+    local peer, rerr = resolve_peer(input.to)
+    if not peer then
+      return { llm_output = rerr, is_error = true }
+    end
+    local target = peer.name
     local msg_type = input.type or "task"
 
     local msg = {
-      from = PEER_NAME,
+      from = session_name,
+      from_id = session_id,
       to = target,
+      to_id = peer.id,
       type = msg_type,
       content = input.content,
       v = 2,
@@ -767,14 +976,31 @@ Keep progress notes short — the user watches both panes visually.]],
 
     -- Everything is validated before the connection opens, and the registry
     -- only records messages that actually went out.
-    local derr = deliver(target, msg)
+    local derr = deliver(peer, msg)
     if derr then
+      -- An unresolved name whose legacy socket failed too: swap the connect
+      -- error for the honest "no live session" answer, listing what is
+      -- actually on the wire so the sender can pick an id.
+      if peer.legacy_name then
+        local live = list_peers()
+        local lines = { "error: no live session named '" .. target .. "'." }
+        if #live == 0 then
+          lines[#lines + 1] = "No maki session is currently announcing itself on intercom (is maki running with the intercom plugin?)"
+        else
+          lines[#lines + 1] = "Live sessions:"
+          for _, p in ipairs(live) do
+            lines[#lines + 1] = "  - " .. describe_peer(p)
+          end
+        end
+        return { llm_output = table.concat(lines, "\n"), is_error = true }
+      end
       return { llm_output = "error: " .. derr, is_error = true }
     end
 
     if msg.id then
       registry[msg.id] = {
         to = target,
+        to_id = peer.id,
         sent_at = os.time(),
         state = "submitted",
         content_preview = (input.content or ""):sub(1, 80),
@@ -786,6 +1012,7 @@ Keep progress notes short — the user watches both panes visually.]],
 
     local task_id = msg.id or input.reply_to or "?"
     local response = "✓ " .. msg_type .. " #" .. task_id .. " → " .. target
+      .. " (" .. peer.id .. ")"
 
     return {
       llm_output = response,
@@ -802,47 +1029,43 @@ maki.api.register_command({
   nargs = "?",
   handler = function(_opts)
     -- Report the endpoint the listener actually bound, not a recomputation.
-    local name = PEER_NAME
-    local path = socket_path(name)
     local lines = {
-      "intercom: " .. name .. "  (" .. PEER_NAME_SOURCE .. ")",
-      "  socket: " .. path .. "  (" .. SOCKET_DIR_SOURCE .. ")",
+      "intercom: " .. session_name .. "  (" .. SESSION_NAME_SOURCE
+        .. ", id " .. session_id .. ")",
+      "  socket: " .. (bound_socket or socket_path(session_id))
+        .. "  (" .. SOCKET_DIR_SOURCE .. ")",
       "",
     }
 
-    -- The sockets say who is reachable; the cards say who and what they
-    -- own. A card without a socket is left over from a dead session.
-    local sock_names = socket_names()
-    local cards, live = read_cards(sock_names)
-    if #sock_names > 0 or next(cards) then
+    -- Fresh announcements decide who is reachable; a stale one is a dead
+    -- session that never cleaned up, and a name socket without any
+    -- announcement is a pre-registry peer still listening the old way.
+    local peers = all_peers()
+    local legacy_socks = {}
+    for _, n in ipairs(socket_names()) do
+      if n:sub(1, 2) ~= "s-" and n ~= session_name then
+        local covered = false
+        for _, p in ipairs(peers) do
+          if p.name == n and p.fresh then covered = true break end
+        end
+        if not covered then legacy_socks[#legacy_socks + 1] = n end
+      end
+    end
+    if #peers > 0 or #legacy_socks > 0 then
       table.insert(lines, "  peers:")
-      for _, peer in ipairs(sock_names) do
-        local card = cards[peer]
+      for _, p in ipairs(peers) do
         local extra = ""
-        if card and type(card.tier) == "string" and card.tier ~= "" then
-          extra = extra .. "  [" .. card.tier .. "]"
-        end
-        if card and type(card.model) == "string" and card.model ~= "" then
-          extra = extra .. " " .. card.model
-        end
-        if card and type(card.role) == "string" and card.role ~= "" then
-          extra = extra .. "  " .. card.role
-        end
-        if card and type(card.caps) == "string" and card.caps ~= "" then
-          extra = extra .. "  caps: " .. card.caps
-        end
-        if card and type(card.project) == "string" and card.project ~= peer then
-          extra = extra .. "  (project " .. card.project .. ")"
-        end
-        table.insert(lines, "    " .. peer .. (peer == name and " ←" or "") .. extra)
+        local tier = type(p.tier) == "string" and p.tier or ""
+        if tier ~= "" then extra = extra .. "  [" .. tier .. "]" end
+        if type(p.model) == "string" and p.model ~= "" then extra = extra .. " " .. p.model end
+        if type(p.role) == "string" and p.role ~= "" then extra = extra .. "  " .. p.role end
+        if type(p.caps) == "string" and p.caps ~= "" then extra = extra .. "  caps: " .. p.caps end
+        table.insert(lines, "    " .. p.name .. " (id " .. p.id .. ")"
+          .. (p.id == session_id and " ←" or "")
+          .. (p.fresh and "" or "  (heartbeat lost)") .. extra)
       end
-      local stale = {}
-      for peer in pairs(cards) do
-        if not live[peer] then stale[#stale + 1] = peer end
-      end
-      table.sort(stale)
-      for _, peer in ipairs(stale) do
-        table.insert(lines, "    " .. peer .. "  (stale: card, no socket)")
+      for _, n in ipairs(legacy_socks) do
+        table.insert(lines, "    " .. n .. "  (legacy: socket only, no announcement)")
       end
       table.insert(lines, "")
     end
@@ -911,6 +1134,7 @@ Messages wrapped in ASCII boxes (┌─ 📥 ← ...) are from another maki sess
 Handle them as agent-to-agent communication:
 - Reply using the `intercom` tool with type="reply" and the task id as reply_to.
 - Questions back to the sender: use intercom type="question".
+- To answer the sender, `to` may be its display name (the box header label) or the session id shown as (from <id>) in the header; ids keep working after a rename. On a name-ambiguity error, ask the user which session and resend by id.
 - You MAY produce brief normal text for progress notes — the user watches both panes.
 - Default to communicating with your orchestrator; talk to the user only when explicitly asked.
 - When you finish a task, send type="reply" with your result/summary so the orchestrator can review.
@@ -1026,44 +1250,35 @@ if MASTER then
 
   local function fleet_list()
     local lines = { "fleet (you are the master):" }
-    lines[#lines + 1] = "  you: " .. PEER_NAME
+    lines[#lines + 1] = "  you: " .. session_name .. " (id " .. session_id .. ")"
       .. (PEER_TIER ~= "" and (" [" .. PEER_TIER .. "]") or "")
       .. "  ($" .. MASTER_ENV .. ")"
-    local sock_names = socket_names()
-    local cards, live = read_cards(sock_names)
     local count = 0
-    for _, peer in ipairs(sock_names) do
-      if peer ~= PEER_NAME then
+    for _, p in ipairs(all_peers()) do
+      if p.id ~= session_id then
         count = count + 1
-        local card = cards[peer] or {}
-        local tier = type(card.tier) == "string" and card.tier or ""
-        local line = "  " .. peer .. "  live"
-        if tier ~= "" then
-          line = line .. " [" .. tier .. "]"
-          if TIER_NOTE[tier] then line = line .. " — " .. TIER_NOTE[tier] end
-        else
-          line = line .. " [unknown tier — ask it or set " .. TIER_ENV .. "]"
+        local tier = type(p.tier) == "string" and p.tier or ""
+        local line = "  " .. p.name .. "  (id " .. p.id .. ")  "
+          .. (p.fresh and "live" or "STALE — heartbeat lost; its maki is not running")
+        if p.fresh then
+          if tier ~= "" then
+            line = line .. " [" .. tier .. "]"
+            if TIER_NOTE[tier] then line = line .. " — " .. TIER_NOTE[tier] end
+          else
+            line = line .. " [unknown tier — ask it or set " .. TIER_ENV .. "]"
+          end
         end
-        if type(card.model) == "string" and card.model ~= "" then
-          line = line .. "  model: " .. card.model
+        if type(p.model) == "string" and p.model ~= "" then
+          line = line .. "  model: " .. p.model
         end
-        if type(card.caps) == "string" and card.caps ~= "" then
-          line = line .. "  caps: " .. card.caps
+        if type(p.caps) == "string" and p.caps ~= "" then
+          line = line .. "  caps: " .. p.caps
         end
         lines[#lines + 1] = line
       end
     end
-    local stale = {}
-    for peer in pairs(cards) do
-      if not live[peer] and peer ~= PEER_NAME then stale[#stale + 1] = peer end
-    end
-    table.sort(stale)
-    for _, peer in ipairs(stale) do
-      count = count + 1
-      lines[#lines + 1] = "  " .. peer .. "  STALE — card but no socket; its maki is not running"
-    end
     if count == 0 then
-      lines[#lines + 1] = "  (no peers on the wire; start puppet makis with the plugin)"
+      lines[#lines + 1] = "  (no peers announcing; start puppet makis with the plugin)"
     end
     local open_total = 0
     for _, e in pairs(registry) do
@@ -1100,7 +1315,7 @@ if MASTER then
     permission = "run",
     description = [[Orchestrate puppet maki sessions as the master (this session runs with MAKI_MASTER=1).
 
-action="list" — the fleet: every live peer with its tier, model and capabilities, plus stale cards. Tiers say how much to trust each peer: strong reasons at your level; medium is smart but less precise than you, review its results; light is mechanical work only, needs exact steps and gets everything verified.
+action="list" — the fleet: every announced peer with its tier, model and capabilities, plus dead sessions whose heartbeat stopped. Tiers say how much to trust each peer: strong reasons at your level; medium is smart but less precise than you, review its results; light is mechanical work only, needs exact steps and gets everything verified.
 
 action="dispatch" — send one structured task brief (goal, steps, avoid, report) to a peer. Puppets run weaker models than you: keep each brief small, concrete and verifiable. Large payloads go in files; name the paths in steps/report, do not paste them.
 
@@ -1161,14 +1376,14 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
       local action = input.action or "list"
 
       if action == "dispatch" then
-        local target = type(input.to) == "string" and resolve_name(input.to)
-        if not valid_peer_name(target) then
+        local peer, rerr = resolve_peer(input.to)
+        if not peer then
           return {
-            llm_output = "error: invalid target '" .. tostring(input.to)
-              .. "': run action=list for the fleet",
+            llm_output = rerr .. "\n(run action=list for the fleet)",
             is_error = true,
           }
         end
+        local target = peer.name
         if type(input.goal) ~= "string" or input.goal:match("%S") == nil then
           return { llm_output = "error: dispatch needs a non-empty goal", is_error = true }
         end
@@ -1190,8 +1405,10 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
         if #goal > MAX_CAPS_LEN * 2 then goal = goal:sub(1, MAX_CAPS_LEN * 2) end
 
         local msg = {
-          from = PEER_NAME,
+          from = session_name,
+          from_id = session_id,
           to = target,
+          to_id = peer.id,
           type = "task",
           content = format_brief({ goal = goal, steps = steps, avoid = avoid, report = report }),
           v = 2,
@@ -1199,12 +1416,13 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
           plan = plan,
           id = short_id(),
         }
-        local derr = deliver(target, msg)
+        local derr = deliver(peer, msg)
         if derr then
           return { llm_output = "error: " .. derr, is_error = true }
         end
         registry[msg.id] = {
           to = target,
+          to_id = peer.id,
           sent_at = os.time(),
           state = "submitted",
           content_preview = goal:sub(1, 80),
@@ -1216,6 +1434,7 @@ Plan with plan="name" on dispatch and poll it with action="status". Tasks stuck 
         end
         return {
           llm_output = "✓ task #" .. msg.id .. " → " .. target
+            .. " (" .. peer.id .. ")"
             .. (plan and ("  (plan " .. plan .. ")") or ""),
           body = send_box(msg),
         }
@@ -1270,6 +1489,55 @@ You orchestrate other maki sessions; the user gives orders to you.
 - When all of a plan's tasks are terminal, synthesise the results into one answer for the user.]],
   })
 end
+
+-- ─── announcements ────────────────────────────────────────────────────────
+-- Keep this session's announcement fresh and follow title/cwd changes:
+-- resolution must always see the current name, so a renamed title becomes
+-- routable at once and the previous name stops resolving in the same
+-- moment. create_autocmd and the session events are guarded: maki builds
+-- without them follow title changes via the heartbeat instead of at once.
+
+local aok, aerr = pcall(maki.api.create_autocmd, { "SessionTitleChanged", "SessionCwdChanged" }, {
+  callback = function(ev)
+    local sid = ev and ev.data and ev.data.session_id or nil
+    if sid and sid ~= session_id then return end
+    local fresh, fresh_src = current_name()
+    if fresh ~= session_name then
+      session_name, SESSION_NAME_SOURCE = fresh, fresh_src
+      maki.log.info("intercom: now '" .. session_name .. "'")
+    end
+    announce()
+  end,
+})
+if not aok then
+  maki.log.info("intercom: session autocmds unavailable (" .. tostring(aerr)
+    .. "); title changes will follow via heartbeat")
+end
+
+maki.async.spawn(function()
+  while true do
+    local ok, err = pcall(function()
+      -- The listener may have bound before any session existed; keep
+      -- trying to adopt the real id so the announcement stops carrying
+      -- the cwd label.
+      if ensure_session_id() then
+        local fresh = current_name()
+        if fresh ~= session_name then
+          session_name = fresh
+        end
+      end
+      announce()
+    end)
+    if not ok then
+      maki.log.warn("intercom: heartbeat failed: " .. tostring(err))
+    end
+    local sok = pcall(maki.async.sleep, HEARTBEAT_SECONDS * 1000)
+    if not sok then
+      maki.log.warn("intercom: no async sleep; announcement heartbeat stopped")
+      return
+    end
+  end
+end)
 
 -- ─── start ────────────────────────────────────────────────────────────────
 

@@ -15,13 +15,15 @@ jobs:
         run: lua5.4 tests/box.lua
       - name: Test socket directory resolution
         run: lua5.4 tests/socket_dir.lua
-      - name: Test peer name resolution
-        run: lua5.4 tests/peer_name.lua
+      - name: Test display-name and session-id resolution
+        run: lua5.4 tests/naming.lua
+      - name: Test peer registry and resolution
+        run: lua5.4 tests/registry.lua
+      - name: Test routing end to end through the tool
+        run: lua5.4 tests/routing.lua
       - name: Test task state transitions
         run: lua5.4 tests/lifecycle.lua
       - name: Test artifact validation and rendering
         run: lua5.4 tests/artifacts.lua
-      - name: Test peer cards
-        run: lua5.4 tests/peer_card.lua
       - name: Test master mode
         run: lua5.4 tests/master.lua
